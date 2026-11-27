@@ -79,3 +79,26 @@ python train.py --config configs/sft.yaml
 Qwen 和 Llama 3 使用各自的对话控制标记。其他支持 `AutoModelForCausalLM` 且附带 fast tokenizer 的模型优先使用支持 assistant mask 的原模板，否则使用通用角色模板。最终 tokenizer 会保存训练使用的模板。
 
 如果只想先试通流程，可以复制配置，将 `dataset.max_samples` 改为 `8`，`training.max_steps` 改为 `1`，并为这次试跑设置单独的 `training.output_dir`。
+
+## 评估模型
+
+安装评估依赖后，可给 `evaluate.py` 传 Hugging Face 模型 ID、训练输出目录或 `checkpoint-*`。默认跑全部七项。下面用本地 checkpoint 评估数学题。
+
+```bash
+python -m pip install -r requirements-eval.txt
+python evaluate.py --model outputs/qwen3-math-sft/checkpoint-250 \
+  --tasks aime25 aime26 amc23 olympiadbench math500 \
+  --output-dir outputs/eval-checkpoint-250-math
+```
+
+数学评估使用 AIME25、AIME26、AMC23、MATH500 和 OlympiadBench 的英文纯文本开放数学子集 `OE_TO_maths_en_COMP`。AIME 按最终整数精确比较，AMC23、MATH500 和 OlympiadBench 使用 Math-Verify。OlympiadBench 多答案题要求全部匹配，采用本项目的 Math-Verify 判分口径。 [Math-Verify](https://github.com/huggingface/Math-Verify) · [OlympiadBench 子集](https://huggingface.co/datasets/Hothan/OlympiadBench/viewer/OE_TO_maths_en_COMP)
+
+HumanEval+ 和 MBPP+ 只生成兼容 EvalPlus 的 JSONL，可在没有 Docker 的服务器上运行。省略 `--tasks` 会运行所有七项，直接判分数学题并导出代码生成结果。加 `--limit 2` 可先查看每项的前两题输出。需要计算 Plus pass@1 时，将完整 JSONL 交给隔离环境中的 EvalPlus 判分。 [EvalPlus](https://github.com/evalplus/evalplus/blob/master/docs/cli.md#code-evaluation)
+
+```bash
+python evaluate.py --model outputs/qwen3-math-sft \
+  --tasks humaneval_plus mbpp_plus \
+  --output-dir outputs/eval-sft-code
+```
+
+每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。评估使用 zero-shot 贪心生成，可用 `--batch-size` 和 `--math-max-new-tokens` 或 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。数学和代码的生成长度上限分别为 4096 和 2048。
