@@ -1,4 +1,5 @@
 import argparse
+import json
 from pathlib import Path
 
 import yaml
@@ -13,6 +14,38 @@ from transformers import (
 )
 
 from sft_data import load_sft_tokenizer, selected_examples
+
+
+def apply_overrides(config, overrides):
+    for override in overrides:
+        key, separator, raw_value = override.partition("=")
+        path = key.split(".")
+        if not separator or not all(path):
+            raise ValueError(f"--set 需要 KEY=VALUE，收到 {override!r}")
+
+        section = config
+        for name in path[:-1]:
+            section = section.get(name)
+            if not isinstance(section, dict):
+                raise ValueError(f"找不到配置路径 {key!r}")
+        if (
+            len(path) == 1
+            and key not in config
+            and key
+            not in {
+                "model_name_or_path",
+                "tokenizer_name_or_path",
+                "resume_from_checkpoint",
+            }
+        ):
+            raise ValueError(f"未知配置项 {key!r}")
+
+        # JSON 解析数字、布尔值和 null，普通模型 ID、路径和 no 保留为字符串。
+        try:
+            value = json.loads(raw_value)
+        except json.JSONDecodeError:
+            value = raw_value
+        section[path[-1]] = value
 
 
 def tokenized_examples(**kwargs):
@@ -38,6 +71,15 @@ def training_samples(tokenizer, data):
 
 def train(config):
     args = TrainingArguments(**config["training"])
+    if args.process_index == 0:
+        # 只修改日志副本，训练仍使用传入的配置。
+        display_config = {**config, "training": config["training"].copy()}
+        for key in ("hub_token", "push_to_hub_token"):
+            if display_config["training"].get(key):
+                display_config["training"][key] = "<redacted>"
+        formatted = yaml.safe_dump(display_config, allow_unicode=True, sort_keys=False)
+        print(f"本次训练配置\n{formatted}", end="", flush=True)
+
     set_seed(args.seed)
 
     resume_from = config.get("resume_from_checkpoint")
@@ -91,6 +133,19 @@ def train(config):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="对 Hugging Face 因果语言模型进行 SFT")
     parser.add_argument("--config", type=Path, default=Path("configs/sft.yaml"))
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="覆盖 YAML 配置，可重复使用，例如 --set dataset.subset=code",
+    )
     cli_args = parser.parse_args()
     with cli_args.config.open(encoding="utf-8") as config_file:
-        train(yaml.safe_load(config_file))
+        config = yaml.safe_load(config_file)
+    try:
+        apply_overrides(config, cli_args.overrides)
+    except ValueError as error:
+        parser.error(str(error))
+    train(config)

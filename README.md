@@ -24,6 +24,22 @@ env -u HUGGINGFACE_CO_RESOLVE_ENDPOINT HF_ENDPOINT=https://huggingface.co python
 
 训练过程中写入 `output_dir/checkpoint-*`。训练结束后，模型和 tokenizer 一起保存在 `output_dir`，可用 `from_pretrained` 重新加载。支持 BF16 的 GPU 可将 `training.bf16` 改为 `true`。
 
+## 在命令行覆盖配置
+
+训练时可以重复使用 `--set KEY=VALUE`。命令行的值优先于 YAML，同一项以最后一次指定的值为准。模型和数据加载前，主进程会打印合并后的配置。下面用 Llama 3.2 1B 训练 AM-Qwen3-Distilled 的 `code` 子集。
+
+```bash
+python train.py --config configs/sft.yaml \
+  --set model_name_or_path=meta-llama/Llama-3.2-1B \
+  --set dataset.source=am \
+  --set dataset.subset=code \
+  --set dataset.split=train \
+  --set dataset.local_path=null \
+  --set training.output_dir=outputs/llama-am-code
+```
+
+`dataset.local_path=null` 让训练从 Hugging Face 读取所选子集。已有对应的 JSONL 时可填本地路径，例如 `--set dataset.local_path=data/am-code-train.jsonl`。如果原配置填写了 `resume_from_checkpoint`，开始新一轮训练时加 `--set resume_from_checkpoint=null`。切换模型或数据源时，也要核对原配置中的 `tokenizer_name_or_path` 和 `dataset.revision`。
+
 ## 选择数据集和 split
 
 编辑 `configs/sft.yaml` 的 `dataset` 段。每次训练选择一个来源、一个子集和一个上游 split。
