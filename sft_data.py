@@ -1,0 +1,178 @@
+import json
+import re
+from contextlib import closing
+from pathlib import Path
+
+from huggingface_hub import HfFileSystem
+from transformers import AutoTokenizer
+
+
+def read_jsonl(stream):
+    for line in stream:
+        if line.strip():
+            yield json.loads(line)
+
+
+def read_rows(source, subset, split, revision="main", local_path=None):
+    """逐行读取本地 JSONL 或所选子集的远程分片。"""
+    if subset not in {"math", "code"}:
+        raise ValueError("dataset.subset 必须是 math 或 code")
+
+    if local_path:
+        with Path(local_path).open(encoding="utf-8") as stream:
+            yield from read_jsonl(stream)
+        return
+
+    fs = HfFileSystem()
+    if source == "ultradata" and split in {"think", "no_think"}:
+        root = f"datasets/openbmb/UltraData-SFT-2605@{revision}"
+        paths = sorted(fs.glob(f"{root}/data/{split}/{subset.title()}/*.jsonl"))
+    elif source == "am" and split == "train":
+        root = f"datasets/a-m-team/AM-Qwen3-Distilled@{revision}"
+        paths = [f"{root}/{subset}.jsonl"]
+    else:
+        raise ValueError(
+            "ultradata 的 split 为 think 或 no_think，am 的 split 为 train"
+        )
+
+    if not paths:
+        raise FileNotFoundError(f"找不到 {root} 中 {subset}/{split} 的 JSONL 文件")
+
+    for path in paths:
+        # 直接解析 JSON，避免可变的元数据字段影响 Arrow 的 schema 推断。
+        with fs.open(path, "rt", encoding="utf-8", block_size=0) as stream:
+            yield from read_jsonl(stream)
+
+
+def to_messages(row, source):
+    if source == "am":
+        messages = (
+            [{"role": "system", "content": row["system"]}] if row.get("system") else []
+        )
+        for turn in row["conversations"]:
+            role = "user" if turn["from"] == "human" else turn["from"]
+            messages.append({"role": role, "content": turn["value"]})
+        return messages
+
+    messages = []
+    for turn in row["messages"]:
+        role, content = turn["role"], turn["content"]
+        reasoning = turn.get("reasoning_content")
+        if role == "assistant" and reasoning and "</think>" not in content:
+            content = f"<think>\n{reasoning}\n</think>\n\n{content}"
+        messages.append({"role": role, "content": content})
+    return messages
+
+
+# generation 块只标记回答及该轮结束符，角色标头和用户输入只用作上下文。
+CHAT_TEMPLATE = """\
+{{- BOS -}}
+{%- for message in messages -%}
+    {{- HEADER.format(message.role) -}}
+    {%- if message.role == 'assistant' -%}
+        {%- generation -%}{{- message.content + TURN_END -}}{%- endgeneration -%}
+    {%- else -%}
+        {{- message.content + TURN_END -}}
+    {%- endif -%}
+    {{- SEPARATOR -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- HEADER.format('assistant') -}}{%- endif -%}
+"""
+
+
+def configure_chat(tokenizer):
+    # 模型原有模板提供 assistant mask 时直接复用，例如本项目保存的 checkpoint。
+    template = tokenizer.chat_template
+    if isinstance(template, dict):
+        template = template.get("default")
+
+    vocab = tokenizer.get_added_vocab()
+    if "<|im_end|>" in vocab and "<|im_start|>" in vocab:
+        bos, header, turn_end, separator = "''", "<|im_start|>{}\n", "<|im_end|>", "\n"
+    elif "<|eot_id|>" in vocab and "<|start_header_id|>" in vocab:
+        bos = "bos_token"
+        header, turn_end, separator = (
+            "<|start_header_id|>{}<|end_header_id|>\n\n",
+            "<|eot_id|>",
+            "",
+        )
+    else:
+        bos, header, turn_end, separator = (
+            "bos_token | default('', true)",
+            "{}:\n",
+            None,
+            "\n",
+        )
+
+    if not re.search(r"{%[-+]?\s*generation\s*[-+]?%}", template or ""):
+        tokenizer.chat_template = (
+            CHAT_TEMPLATE.replace("BOS", bos)
+            .replace("HEADER", repr(header))
+            .replace("TURN_END", repr(turn_end) if turn_end else "eos_token")
+            .replace("SEPARATOR", repr(separator))
+        )
+
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = tokenizer.truncation_side = "right"
+    return vocab[turn_end] if turn_end else None
+
+
+def load_sft_tokenizer(config):
+    model_path = config.get("resume_from_checkpoint") or config["model_name_or_path"]
+    tokenizer_path = config.get("tokenizer_name_or_path") or model_path
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, use_fast=True)
+    return tokenizer, configure_chat(tokenizer)
+
+
+def selected_examples(
+    tokenizer,
+    max_samples,
+    max_seq_length,
+    source,
+    subset,
+    split,
+    revision="main",
+    local_path=None,
+):
+    """按训练规则筛选，同时保留原始行供导出。"""
+    if max_samples < 1 or max_seq_length < 2:
+        raise ValueError("max_samples 至少为 1，max_seq_length 至少为 2")
+
+    count = 0
+    # 取满样本即关闭流，训练和导出使用相同的读取顺序和截断规则。
+    with closing(read_rows(source, subset, split, revision, local_path)) as rows:
+        for row in rows:
+            messages = to_messages(row, source)
+            if not any(
+                turn["role"] == "assistant" and turn["content"].strip()
+                for turn in messages
+            ):
+                continue
+
+            encoded = tokenizer.apply_chat_template(
+                messages,
+                truncation=True,
+                max_length=max_seq_length,
+                return_dict=True,
+                return_assistant_tokens_mask=True,
+            )
+            input_ids = encoded["input_ids"]
+            assistant_mask = encoded["assistant_masks"]
+            # 因果 LM 的首个 token 没有预测目标。跳过截断后没有可监督回答的样本。
+            if not any(assistant_mask[1:]):
+                continue
+            labels = [
+                token if supervised else -100
+                for token, supervised in zip(input_ids, assistant_mask)
+            ]
+            yield row, {"input_ids": input_ids, "labels": labels}
+
+            count += 1
+            if count == max_samples:
+                return
+
+    dataset_name = local_path or f"{subset}/{split}"
+    raise ValueError(
+        f"{dataset_name} 只有 {count} 条可训练样本，少于 max_samples={max_samples}"
+    )

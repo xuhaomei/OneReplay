@@ -1,0 +1,62 @@
+# OneReplay
+
+用 Hugging Face Transformers `Trainer` 对因果语言模型做全参数监督微调。默认从 UltraData-SFT-2605 的 `Math / no_think` 流式取 20,000 条可训练样本，对 `Qwen/Qwen3-1.7B-Base` 训练一轮。Loss 只计算 assistant 的回答和结束符，用户、系统消息及 padding 不参与 loss。
+
+## 安装和运行
+
+使用 Python 3.10–3.13。如果使用 CUDA，可在激活虚拟环境后先安装与显卡驱动匹配的 `torch==2.6.0` CUDA wheel，再运行 `pip install -r requirements.txt`。 [PyTorch 2.6.0 安装指引](https://pytorch.org/get-started/previous-versions/#v260)
+
+使用有权限的 Hugging Face 账号接受数据集或模型页面的访问条件，再登录。 [UltraData-SFT-2605](https://huggingface.co/datasets/openbmb/UltraData-SFT-2605) · [Llama 3.2 1B](https://huggingface.co/meta-llama/Llama-3.2-1B)
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+hf auth login
+python train.py --config configs/sft.yaml
+```
+
+如果本机设置了 Hugging Face 镜像且下载失败，可用官方端点重试。登录和训练应使用同一个端点。
+
+```bash
+env -u HUGGINGFACE_CO_RESOLVE_ENDPOINT HF_ENDPOINT=https://huggingface.co python train.py --config configs/sft.yaml
+```
+
+训练过程中写入 `output_dir/checkpoint-*`。训练结束后，模型和 tokenizer 一起保存在 `output_dir`，可用 `from_pretrained` 重新加载。支持 BF16 的 GPU 可将 `training.bf16` 改为 `true`。
+
+## 选择数据集和 split
+
+编辑 `configs/sft.yaml` 的 `dataset` 段。每次训练选择一个来源、一个子集和一个上游 split。
+
+| 数据集 | `source` | `subset` | `split` |
+| --- | --- | --- | --- |
+| [UltraData-SFT-2605](https://huggingface.co/datasets/openbmb/UltraData-SFT-2605) | `ultradata` | `math` 或 `code` | `think` 或 `no_think` |
+| [AM-Qwen3-Distilled](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled) | `am` | `math` 或 `code` | `train` |
+
+脚本按文件名顺序读取所选数据，按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。取满前 20,000 条可训练样本后停止读取，分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
+
+默认 20,000 条全部用于训练。将 `dataset.validation_ratio` 设为 `0.05` 会按 `training.seed` 划分为 19,000 条训练和 1,000 条验证样本。将 `training.eval_strategy` 设为 `epoch` 可每轮计算一次验证 loss。
+
+## 保存子集并使用本地数据训练
+
+先在配置中选好数据源、子集和 split，再运行导出脚本。默认配置会保存为 `data/ultradata-math-no_think.jsonl`，也可通过 `--output` 指定其他路径。
+
+```bash
+python download_data.py --config configs/sft.yaml
+```
+
+导出按训练使用的 tokenizer 和 `max_seq_length` 筛选，默认保存 20,000 条可训练样本，保留每条记录的原始字段。导出只加载 tokenizer。然后在同一份配置的 `dataset` 段设置 `local_path: data/ultradata-math-no_think.jsonl`，再运行 `python train.py --config configs/sft.yaml`。训练会直接从该文件读数据。保持导出时的 tokenizer 和长度设置可以复用同一批样本，验证集仍由训练时的 `validation_ratio` 划分。
+
+## 更换模型或继续训练
+
+| 使用场景 | 配置 |
+| --- | --- |
+| 从 Hugging Face 基础模型开始 | `model_name_or_path: Qwen/Qwen3-1.7B-Base` 或 `meta-llama/Llama-3.2-1B` |
+| 用本地权重开始一轮新的 SFT | `model_name_or_path: ./path/to/checkpoint`，`resume_from_checkpoint` 留空 |
+| 恢复一次中断的训练 | `resume_from_checkpoint: ./outputs/qwen3-math-sft/checkpoint-250`，沿用原来的数据和训练配置 |
+
+本地权重目录使用 Hugging Face `save_pretrained` 格式。如果目录中缺少 tokenizer 文件，可通过 `tokenizer_name_or_path` 指定对应的原 tokenizer。中断续跑使用带训练状态的 `checkpoint-*` 目录。
+
+Qwen 和 Llama 3 使用各自的对话控制标记。其他支持 `AutoModelForCausalLM` 且附带 fast tokenizer 的模型优先使用支持 assistant mask 的原模板，否则使用通用角色模板。最终 tokenizer 会保存训练使用的模板。
+
+如果只想先试通流程，可以复制配置，将 `dataset.max_samples` 改为 `8`，`training.max_steps` 改为 `1`，并为这次试跑设置单独的 `training.output_dir`。

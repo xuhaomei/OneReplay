@@ -1,0 +1,30 @@
+model_name_or_path: Qwen/Qwen3-1.7B-Base
+# 也可以填写 meta-llama/Llama-3.2-1B 或本地 Hugging Face 模型目录。
+tokenizer_name_or_path: null     # 可选，checkpoint 没有 tokenizer 时填写原 tokenizer 的路径或模型 ID。
+resume_from_checkpoint: null    # 可选，填 Trainer checkpoint-* 目录以恢复优化器和训练步数。
+
+dataset:
+  source: ultradata              # ultradata | am
+  subset: math                   # math | code
+  split: no_think                # ultradata: think | no_think，am: train
+  local_path: null               # 使用本地数据时填导出的 JSONL 路径。
+  max_samples: 20000
+  max_seq_length: 2048
+  validation_ratio: 0.0         # 例如 0.05 会从总共 2 万条里留出 1000 条验证数据。
+  # revision: main              # 可填写数据集 commit SHA，固定数据版本。
+
+training:
+  output_dir: outputs/qwen3-math-sft
+  num_train_epochs: 1
+  learning_rate: 2.0e-5
+  per_device_train_batch_size: 1
+  per_device_eval_batch_size: 1
+  gradient_accumulation_steps: 16
+  gradient_checkpointing: true
+  bf16: false                    # 支持 BF16 的 GPU 上可改为 true。
+  seed: 42
+  logging_steps: 10
+  save_strategy: steps
+  save_steps: 250
+  eval_strategy: "no"            # 留出验证集时可改为 epoch，训练期间计算验证 loss。
+  report_to: none

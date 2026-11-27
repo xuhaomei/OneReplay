@@ -1,0 +1,11 @@
+# Trainer 恢复优化器和学习率调度器状态需要 PyTorch 2.6 或更高版本。
+torch==2.6.0
+transformers==4.57.1
+accelerate==1.15.0
+datasets==4.8.5
+huggingface-hub==0.36.2
+PyYAML==6.0.4
+
+# 固定助手回答掩码和 Hugging Face 流式读取使用的底层库。
+tokenizers==0.22.2
+fsspec==2026.2.0
