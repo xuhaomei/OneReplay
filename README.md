@@ -39,13 +39,16 @@ env -u HUGGINGFACE_CO_RESOLVE_ENDPOINT HF_ENDPOINT=https://huggingface.co python
 
 ## 保存子集并使用本地数据训练
 
-先在配置中选好数据源、子集和 split，再运行导出脚本。默认配置会保存为 `data/ultradata-math-no_think.jsonl`，也可通过 `--output` 指定其他路径。
+在配置的 `dataset` 段选好数据源、子集和 split，把 `local_path` 设为要保存的 JSONL 路径，例如 `data/ultradata-math-no_think.jsonl`。导出和训练可以直接使用同一份配置。
 
 ```bash
 python download_data.py --config configs/sft.yaml
+python train.py --config configs/sft.yaml
 ```
 
-导出按训练使用的 tokenizer 和 `max_seq_length` 筛选，默认保存 20,000 条可训练样本，保留每条记录的原始字段。导出只加载 tokenizer。然后在同一份配置的 `dataset` 段设置 `local_path: data/ultradata-math-no_think.jsonl`，再运行 `python train.py --config configs/sft.yaml`。训练会直接从该文件读数据。保持导出时的 tokenizer 和长度设置可以复用同一批样本，验证集仍由训练时的 `validation_ratio` 划分。
+导出路径按 `--output`、`dataset.local_path`、`data/<source>-<subset>-<split>.jsonl` 的顺序取值。使用 `--output` 临时改路径时，可把 `local_path` 改成实际保存路径，让训练读取该文件。
+
+导出按训练使用的 tokenizer 和 `max_seq_length` 筛选，默认保存 20,000 条可训练样本，保留每条记录的原始字段。导出只加载 tokenizer。保持导出时的 tokenizer 和长度设置可以复用同一批样本，验证集仍由训练时的 `validation_ratio` 划分。
 
 ## 更换模型或继续训练
 

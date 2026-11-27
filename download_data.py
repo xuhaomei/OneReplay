@@ -44,14 +44,17 @@ if __name__ == "__main__":
     )
     parser.add_argument("--config", type=Path, default=Path("configs/sft.yaml"))
     parser.add_argument(
-        "--output", type=Path, help="默认保存到 data/<source>-<subset>-<split>.jsonl"
+        "--output",
+        type=Path,
+        help="覆盖 dataset.local_path，未指定路径时保存到 data/<source>-<subset>-<split>.jsonl",
     )
     args = parser.parse_args()
     with args.config.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     data = config["dataset"]
-    output = (
+    output = Path(
         args.output
+        or data.get("local_path")
         or Path("data") / f"{data['source']}-{data['subset']}-{data['split']}.jsonl"
     )
     export_subset(config, output)
