@@ -21,10 +21,13 @@ def final_answer(response):
 
     line = text.rsplit("\n", 1)[-1].strip().strip("*").strip()
     explicit = re.fullmatch(
-        r"(?:the\s+)?(?:final\s+)?answer\s*(?:is\s+|:\s*)(.+)", line, re.I
+        r"(?:(?:therefore|thus|hence|so)[,\s]+)?"
+        r"(?:the\s+)?(?:final\s+)?answer\s*(?:is\s+|:\s*)(.+)",
+        line,
+        re.I,
     )
     if explicit:
-        return explicit[1].strip().rstrip(".")
+        return explicit[1].strip().rstrip(".").strip("* ") or None
     if re.fullmatch(r"[-+]?\d+(?:\.\d+)?\.?|\$+[^$]+\$+|\\\(.+\\\)", line):
         return line.rstrip(".")
     return None
@@ -103,6 +106,8 @@ def score_math(task, row, answer):
         return False
     if task in {"aime25", "aime26"}:
         integer = answer.strip().strip("$").strip()
+        if integer.startswith(r"\(") and integer.endswith(r"\)"):
+            integer = integer[2:-2].strip()
         return bool(re.fullmatch(r"[0-9]{1,3}", integer)) and int(integer) == int(
             row["answer"]
         )
