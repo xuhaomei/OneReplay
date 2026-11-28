@@ -17,15 +17,24 @@ dataset:
 training:
   output_dir: outputs/qwen3-math-sft
   num_train_epochs: 1
-  learning_rate: 2.0e-5
+  learning_rate: 3.0e-5
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  weight_decay: 1.0e-2
+  max_grad_norm: 1.0
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine_with_min_lr
+  lr_scheduler_kwargs:
+    min_lr_rate: 0.1
   per_device_train_batch_size: 1
   per_device_eval_batch_size: 1
-  gradient_accumulation_steps: 16
-  gradient_checkpointing: true
-  bf16: false                    # 支持 BF16 的 GPU 上可改为 true。
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: false
+  bf16: true                    # 支持 BF16 的 GPU 上可改为 true。
   seed: 42
   logging_steps: 10
   save_strategy: steps
-  save_steps: 250
+  save_steps: 500
+  save_total_limit: 3
   eval_strategy: "no"            # 留出验证集时可改为 epoch，训练期间计算验证 loss。
   report_to: none
