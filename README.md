@@ -48,8 +48,9 @@ python train.py --config configs/sft.yaml \
 | --- | --- | --- | --- |
 | [UltraData-SFT-2605](https://huggingface.co/datasets/openbmb/UltraData-SFT-2605) | `ultradata` | `math` 或 `code` | `think` 或 `no_think` |
 | [AM-Qwen3-Distilled](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled) | `am` | `math` 或 `code` | `train` |
+| [LoopRes-Qwen3-SFT 的 Qwen3-8B 子集](https://huggingface.co/datasets/oahzxl/LoopRes-Qwen3-SFT) | `loopres` | `math` 或 `code` | `train` |
 
-脚本按文件名顺序读取所选数据，按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。取满前 20,000 条可训练样本后停止读取，分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
+脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。取满前 20,000 条可训练样本后停止读取，分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
 
 默认 20,000 条全部用于训练。将 `dataset.validation_ratio` 设为 `0.05` 会按 `training.seed` 划分为 19,000 条训练和 1,000 条验证样本。将 `training.eval_strategy` 设为 `epoch` 可每轮计算一次验证 loss。
 
@@ -65,6 +66,24 @@ python train.py --config configs/sft.yaml
 导出路径按 `--output`、`dataset.local_path`、`data/<source>-<subset>-<split>.jsonl` 的顺序取值。使用 `--output` 临时改路径时，可把 `local_path` 改成实际保存路径，让训练读取该文件。
 
 导出按训练使用的 tokenizer 和 `max_seq_length` 筛选，默认保存 20,000 条可训练样本，保留每条记录的原始字段。导出只加载 tokenizer。保持导出时的 tokenizer 和长度设置可以复用同一批样本，验证集仍由训练时的 `validation_ratio` 划分。
+
+### 使用 LoopRes 的数学数据
+
+把配置的 `dataset` 段设置如下，再运行上面的导出和训练命令。若要直接从 Hugging Face 流式读取，把 `local_path` 设为 `null`，然后直接运行训练命令。
+
+```yaml
+dataset:
+  source: loopres
+  subset: math
+  split: train
+  local_path: data/loopres-qwen3-8b-math-4k.jsonl
+  max_samples: 20000
+  max_seq_length: 4096
+  skip_overlong: true
+  validation_ratio: 0.0
+```
+
+`source: loopres` 使用 Qwen3-8B 教师的回复，对远程数据和本地 JSONL 都按 `domain` 筛选。教师回复中的 thinking 和最终答案一起参与监督。对照已有的 UltraData 4K-complete 训练时，可以把 `max_samples` 设为相同的 16,888，并设置独立的 `training.output_dir`。
 
 ## 更换模型或继续训练
 

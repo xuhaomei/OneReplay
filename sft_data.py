@@ -19,32 +19,49 @@ def read_rows(source, subset, split, revision="main", local_path=None):
         raise ValueError("dataset.subset 必须是 math 或 code")
 
     if local_path:
-        with Path(local_path).open(encoding="utf-8") as stream:
-            yield from read_jsonl(stream)
-        return
-
-    fs = HfFileSystem()
-    if source == "ultradata" and split in {"think", "no_think"}:
-        root = f"datasets/openbmb/UltraData-SFT-2605@{revision}"
-        paths = sorted(fs.glob(f"{root}/data/{split}/{subset.title()}/*.jsonl"))
-    elif source == "am" and split == "train":
-        root = f"datasets/a-m-team/AM-Qwen3-Distilled@{revision}"
-        paths = [f"{root}/{subset}.jsonl"]
+        paths = [local_path]
     else:
-        raise ValueError(
-            "ultradata 的 split 为 think 或 no_think，am 的 split 为 train"
-        )
+        fs = HfFileSystem()
+        if source == "ultradata" and split in {"think", "no_think"}:
+            root = f"datasets/openbmb/UltraData-SFT-2605@{revision}"
+            paths = sorted(fs.glob(f"{root}/data/{split}/{subset.title()}/*.jsonl"))
+        elif source == "am" and split == "train":
+            root = f"datasets/a-m-team/AM-Qwen3-Distilled@{revision}"
+            paths = [f"{root}/{subset}.jsonl"]
+        elif source == "loopres" and split == "train":
+            root = f"datasets/oahzxl/LoopRes-Qwen3-SFT@{revision}"
+            paths = [f"{root}/Qwen3-8B/{split}.jsonl"]
+        else:
+            raise ValueError(
+                "ultradata 的 split 为 think 或 no_think，am 和 loopres 的 split 为 train"
+            )
 
-    if not paths:
-        raise FileNotFoundError(f"找不到 {root} 中 {subset}/{split} 的 JSONL 文件")
+        if not paths:
+            raise FileNotFoundError(f"找不到 {root} 中 {subset}/{split} 的 JSONL 文件")
 
+    domain = subset.title()
     for path in paths:
         # 直接解析 JSON，避免可变的元数据字段影响 Arrow 的 schema 推断。
-        with fs.open(path, "rt", encoding="utf-8", block_size=0) as stream:
-            yield from read_jsonl(stream)
+        stream = (
+            Path(path).open(encoding="utf-8")
+            if local_path
+            else fs.open(path, "rt", encoding="utf-8", block_size=0)
+        )
+        with stream:
+            for row in read_jsonl(stream):
+                # LoopRes 的同一份 JSONL 同时存放数学和代码。
+                if source != "loopres" or row["domain"] == domain:
+                    yield row
 
 
 def to_messages(row, source):
+    if source == "loopres":
+        # generation 已包含教师的推理和最终答案，原样作为 assistant 回复。
+        return [
+            {"role": "user", "content": row["question"]},
+            {"role": "assistant", "content": row["generation"]},
+        ]
+
     if source == "am":
         messages = (
             [{"role": "system", "content": row["system"]}] if row.get("system") else []
@@ -134,6 +151,7 @@ def selected_examples(
     split,
     revision="main",
     local_path=None,
+    skip_overlong=False,
 ):
     """按训练规则筛选，同时保留原始行供导出。"""
     if max_samples < 1 or max_seq_length < 2:
@@ -152,13 +170,16 @@ def selected_examples(
 
             encoded = tokenizer.apply_chat_template(
                 messages,
-                truncation=True,
-                max_length=max_seq_length,
+                truncation=not skip_overlong,
+                max_length=None if skip_overlong else max_seq_length,
                 return_dict=True,
                 return_assistant_tokens_mask=True,
             )
             input_ids = encoded["input_ids"]
             assistant_mask = encoded["assistant_masks"]
+            # 完整模式按整段对话计长，超限就跳过以保留答案和结束符。
+            if len(input_ids) > max_seq_length:
+                continue
             # 因果 LM 的首个 token 没有预测目标。跳过截断后没有可监督回答的样本。
             if not any(assistant_mask[1:]):
                 continue
