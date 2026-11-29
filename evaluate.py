@@ -52,6 +52,34 @@ def code_prompt(row):
     )
 
 
+def encode_prompts(tokenizer, rows, prompt, enable_thinking, *, padding=False):
+    chats = [[{"role": "user", "content": prompt(row)}] for row in rows]
+    return tokenizer.apply_chat_template(
+        chats,
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+        padding=padding,
+        return_dict=True,
+        return_tensors="pt" if padding else None,
+        tokenizer_kwargs={
+            "return_token_type_ids": False,
+            "return_attention_mask": padding,
+        },
+    )
+
+
+def decode_completion(tokenizer, tokens, stop_ids, max_new_tokens, *, length_capped=False):
+    # 停止 token 计入生成长度，之后的 padding 不计入。
+    end = next((i for i, token in enumerate(tokens) if token in stop_ids), None)
+    generated_tokens = end + 1 if end is not None else len(tokens)
+    return {
+        "response": tokenizer.decode(tokens[:generated_tokens], skip_special_tokens=True),
+        "generated_tokens": generated_tokens,
+        "hit_length_limit": end is None and (length_capped or generated_tokens == max_new_tokens),
+    }
+
+
 @torch.inference_mode()
 def generate(
     model, tokenizer, stop_ids, rows, prompt, batch_size, max_new_tokens,
@@ -68,19 +96,8 @@ def generate(
         batch = [
             rows[index] for index in range(start, min(start + batch_size, len(rows)))
         ]
-        chats = [[{"role": "user", "content": prompt(row)}] for row in batch]
-        inputs = tokenizer.apply_chat_template(
-            chats,
-            tokenize=True,
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-            padding=True,
-            return_dict=True,
-            return_tensors="pt",
-            tokenizer_kwargs={
-                "return_token_type_ids": False,
-                "return_attention_mask": True,
-            },
+        inputs = encode_prompts(
+            tokenizer, batch, prompt, enable_thinking, padding=True
         ).to(model.device)
         output = model.generate(
             **inputs, generation_config=generation, use_model_defaults=False
@@ -88,17 +105,33 @@ def generate(
         # 只保留新生成的 token，左侧 padding 和题面不参与判分。
         completions = output[:, inputs["input_ids"].shape[1] :].tolist()
         for row, tokens in zip(batch, completions):
-            end = next(
-                (index for index, token in enumerate(tokens) if token in stop_ids), None
-            )
-            generated_tokens = end + 1 if end is not None else len(tokens)
-            yield row, {
-                "response": tokenizer.decode(
-                    tokens[:generated_tokens], skip_special_tokens=True
-                ),
-                "generated_tokens": generated_tokens,
-                "hit_length_limit": end is None and generated_tokens == max_new_tokens,
-            }
+            yield row, decode_completion(tokenizer, tokens, stop_ids, max_new_tokens)
+
+
+def generate_vllm(
+    model, tokenizer, stop_ids, rows, prompt, max_new_tokens, *, enable_thinking=False,
+):
+    from vllm import SamplingParams
+
+    if len(rows) == 0:
+        return
+    # 直接传入套用聊天模板后的 token ID，整项任务交给 vLLM 调度。
+    inputs = encode_prompts(tokenizer, rows, prompt, enable_thinking)
+    prompts = [{"prompt_token_ids": tokens} for tokens in inputs["input_ids"]]
+    sampling = SamplingParams(
+        temperature=0,
+        max_tokens=max_new_tokens,
+        stop_token_ids=stop_ids,
+        ignore_eos=True,  # EOS 和对话结束符均由上面的 stop_token_ids 指定。
+        detokenize=False,
+    )
+    outputs = model.generate(prompts, sampling_params=sampling)
+    for row, output in zip(rows, outputs, strict=True):
+        completion = output.outputs[0]
+        yield row, decode_completion(
+            tokenizer, completion.token_ids, stop_ids, max_new_tokens,
+            length_capped=completion.finish_reason == "length",
+        )
 
 
 def write_json(path, data):
@@ -180,13 +213,19 @@ def main():
     tasks = [*MATH_TASKS, *CODE_TASKS]
     parser.add_argument("--model", required=True, help="模型 ID 或本地 checkpoint 路径")
     parser.add_argument(
+        "--backend", choices=("transformers", "vllm"), default="transformers",
+        help="生成后端，默认使用 Transformers",
+    )
+    parser.add_argument(
         "--tokenizer", help="指定 tokenizer，便于基础模型和微调模型共享对话模板"
     )
     parser.add_argument("--tasks", nargs="+", choices=tasks, default=tasks)
     parser.add_argument(
         "--output-dir", required=True, type=Path, help="本次评估的新输出目录"
     )
-    parser.add_argument("--batch-size", type=positive_integer, default=8)
+    parser.add_argument(
+        "--batch-size", type=positive_integer, default=8, help="Transformers 的批大小"
+    )
     parser.add_argument("--math-max-new-tokens", type=positive_integer, default=4096)
     parser.add_argument("--code-max-new-tokens", type=positive_integer, default=2048)
     parser.add_argument(
@@ -204,6 +243,16 @@ def main():
         "--generate-only", action="store_true", default=True, help=argparse.SUPPRESS
     )
     args = parser.parse_args()
+
+    if args.backend == "vllm":
+        try:
+            from vllm import LLM
+        except ModuleNotFoundError as exc:
+            if exc.name != "vllm":
+                raise
+            parser.error("vLLM 后端需要先安装 requirements-vllm.txt")
+        if not torch.cuda.is_available():
+            parser.error("vLLM 后端需要在可见 CUDA GPU 的节点上运行")
 
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)
@@ -223,11 +272,22 @@ def main():
             if token_id is not None
         )
     )
-    model = (
-        AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
-    )
+    if args.backend == "vllm":
+        model = LLM(
+            model=args.model,
+            tokenizer=args.tokenizer,
+            dtype=str(dtype).removeprefix("torch."),
+            generation_config="vllm",
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
     def generate_rows(rows, prompt, max_new_tokens):
+        if args.backend == "vllm":
+            return generate_vllm(
+                model, tokenizer, stop_ids, rows, prompt, max_new_tokens,
+                enable_thinking=args.enable_thinking is True,
+            )
         return generate(
             model, tokenizer, stop_ids, rows, prompt, args.batch_size, max_new_tokens,
             enable_thinking=args.enable_thinking is True,

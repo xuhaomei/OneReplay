@@ -123,3 +123,23 @@ python evaluate.py --model outputs/qwen3-math-sft \
 每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。评估使用 zero-shot 贪心生成，可用 `--batch-size` 和 `--math-max-new-tokens` 或 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。数学和代码的生成长度上限分别为 4096 和 2048。
 
 评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式，省略时沿用历史评估行为。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
+
+### 用 vLLM 加速生成
+
+在 Linux CUDA 节点上创建独立评估环境。`requirements-vllm.txt` 固定的 vLLM 版本使用 PyTorch 2.6.0，可直接运行离线评估，无需 Docker 或启动服务。 [vLLM 安装文档](https://docs.vllm.ai/en/v0.8.5.post1/getting_started/installation/gpu.html)
+
+```bash
+python3.10 -m venv .venv-vllm
+source .venv-vllm/bin/activate
+python -m pip install -r requirements-vllm.txt
+
+python evaluate.py --backend vllm \
+  --model outputs/qwen3-math-sft/checkpoint-250 \
+  --tasks aime25 aime26 amc23 humaneval_plus mbpp_plus \
+  --thinking --math-max-new-tokens 4096 \
+  --limit 4 --output-dir outputs/eval-vllm-smoke
+```
+
+试跑通过后，移除 `--limit` 并指定新输出目录即可跑完整数据集。`--model` 也可填 `Qwen/Qwen3-1.7B-Base`。示例显式开启 thinking，可按对照实验的设置改用 `--no-thinking` 或省略该选项。
+
+vLLM 按任务接收全部题目并自动调度，`--batch-size` 仅用于 Transformers。两种后端共用聊天模板、生成上限、数学判分和代码 JSONL 格式。若要用满生成预算，输入题面的 token 数与生成上限之和须落在模型的上下文窗口内。`summary.json` 的 `config.backend` 记录实际使用的后端。
