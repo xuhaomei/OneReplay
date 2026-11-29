@@ -97,7 +97,7 @@ CHAT_TEMPLATE = """\
 """
 
 
-def configure_chat(tokenizer, *, thinking_switch=False):
+def configure_chat(tokenizer, *, thinking_switch=False, prefer_model_template=False):
     # 模型原有模板提供 assistant mask 时直接复用，例如本项目保存的 checkpoint。
     template = tokenizer.chat_template
     if isinstance(template, dict):
@@ -127,7 +127,11 @@ def configure_chat(tokenizer, *, thinking_switch=False):
         .replace("TURN_END", repr(turn_end) if turn_end else "eos_token")
         .replace("SEPARATOR", repr(separator))
     )
-    if not re.search(r"{%[-+]?\s*generation\s*[-+]?%}", template or ""):
+    # LoopRes 评估可以复用原生模板，训练还需要 generation 块生成监督掩码。
+    keep_template = template and (
+        prefer_model_template or re.search(r"{%[-+]?\s*generation\s*[-+]?%}", template)
+    )
+    if not keep_template:
         template = tokenizer.chat_template = project_template
 
     if (

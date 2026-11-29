@@ -120,9 +120,24 @@ python evaluate.py --model outputs/qwen3-math-sft \
   --output-dir outputs/eval-sft-code
 ```
 
-每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。评估使用 zero-shot 贪心生成，可用 `--batch-size` 和 `--math-max-new-tokens` 或 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。数学和代码的生成长度上限分别为 4096 和 2048。
+每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。默认使用 zero-shot 贪心生成，数学和代码的生成长度上限分别为 4096 和 2048。可用 `--batch-size`、`--math-max-new-tokens` 和 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。
 
-评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式，省略时沿用历史评估行为。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
+评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式。贪心模式下省略这两个选项会沿用历史评估行为。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
+
+### 按 LoopRes 设置采样
+
+`--protocol loopres` 默认开启 thinking，使用 `temperature=0.6`、`top_p=0.95`、`top_k=20` 和 32,768 个新 token 的生成上限。AIME25、AIME26、AMC23 每题采样 16 次，OlympiadBench、MATH500 每题 1 次，HumanEval+ 每题 4 次，MBPP+ 每题 2 次。两种生成后端都支持此预设。 [LoopRes 附录 A.5](https://arxiv.org/html/2611.31094v1#A1.SS5) · [作者评估配置](https://github.com/NUS-HPC-AI-Lab/LoopRes/blob/main/configs/eval.yaml)
+
+```bash
+python evaluate.py --backend vllm --protocol loopres \
+  --model outputs/qwen3-math-sft/checkpoint-250 \
+  --tasks aime25 aime26 amc23 \
+  --output-dir outputs/eval-loopres-math
+```
+
+可加 `--limit 2 --samples-per-problem 2 --math-max-new-tokens 4096` 缩小试跑，`--seed` 默认值为 0。生成预算会受模型上下文窗口约束。vLLM 按每题的题面长度预留空间，Transformers 按批内最长题面预留空间。
+
+数学 `pass@1` 按每题各次采样的平均正确率计算，再对题目取平均。`total` 是题数，`total_samples` 是回答总数，`correct`、`missing_answer` 和 `hit_length_limit` 按回答计数。JSONL 为每次采样写一行，并用 `sample_index` 标记题内序号。代码题继续导出 EvalPlus JSONL，同一 `task_id` 可有多条回答。本预设沿用项目的题面、数据集与判分实现，适合在同一设置下比较 Base 和 SFT。
 
 ### 用 vLLM 加速生成
 

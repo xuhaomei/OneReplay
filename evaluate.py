@@ -1,5 +1,7 @@
 import argparse
 import json
+from functools import partial
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -25,6 +27,18 @@ MATH_TASKS = {
 CODE_TASKS = {
     "humaneval_plus": _ready_human_eval_plus_path,
     "mbpp_plus": _ready_mbpp_plus_path,
+}
+# LoopRes 附录 A.5 和官方 configs/eval.yaml 中 Qwen3-1.7B 的设置。
+LOOPRES_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+LOOPRES_MAX_NEW_TOKENS = 32768
+LOOPRES_SAMPLES = {
+    "aime25": 16,
+    "aime26": 16,
+    "amc23": 16,
+    "olympiadbench": 1,
+    "math500": 1,
+    "humaneval_plus": 4,
+    "mbpp_plus": 2,
 }
 
 
@@ -80,36 +94,55 @@ def decode_completion(tokenizer, tokens, stop_ids, max_new_tokens, *, length_cap
     }
 
 
+def response_budget(max_new_tokens, context_length, prompt_length):
+    if context_length is None:
+        return max_new_tokens
+    remaining = context_length - prompt_length
+    if remaining < 1:
+        raise ValueError(f"题面占用 {prompt_length} tokens，上下文窗口只有 {context_length} tokens")
+    return min(max_new_tokens, remaining)
+
+
 @torch.inference_mode()
 def generate(
-    model, tokenizer, stop_ids, rows, prompt, batch_size, max_new_tokens,
-    *, enable_thinking=False,
+    model, tokenizer, stop_ids, rows, prompt, max_new_tokens,
+    *, batch_size, enable_thinking, sampling, samples,
 ):
     generation = GenerationConfig(
-        do_sample=False,
+        do_sample=sampling is not None,
         use_cache=True,
         max_new_tokens=max_new_tokens,
         pad_token_id=tokenizer.pad_token_id,
         eos_token_id=stop_ids or None,
+        **(sampling or {}),
     )
-    for start in tqdm(range(0, len(rows), batch_size), desc="生成", unit="batch"):
-        batch = [
-            rows[index] for index in range(start, min(start + batch_size, len(rows)))
-        ]
+    # 按请求分批，--batch-size 始终限制同时生成的序列数。
+    requests = (row for row in rows for _ in range(samples))
+    batches = range(0, len(rows) * samples, batch_size)
+    for _ in tqdm(batches, desc="生成", unit="batch"):
+        batch = list(islice(requests, batch_size))
         inputs = encode_prompts(
             tokenizer, batch, prompt, enable_thinking, padding=True
         ).to(model.device)
+        prompt_length = inputs["input_ids"].shape[1]
+        if sampling is not None:
+            # Transformers 同批共用一个生成上限，按组内最长题面留空间。
+            generation.max_new_tokens = response_budget(
+                max_new_tokens, getattr(model.config, "max_position_embeddings", None),
+                prompt_length,
+            )
         output = model.generate(
             **inputs, generation_config=generation, use_model_defaults=False
         )
         # 只保留新生成的 token，左侧 padding 和题面不参与判分。
-        completions = output[:, inputs["input_ids"].shape[1] :].tolist()
-        for row, tokens in zip(batch, completions):
-            yield row, decode_completion(tokenizer, tokens, stop_ids, max_new_tokens)
+        completions = output[:, prompt_length:].tolist()
+        for row, tokens in zip(batch, completions, strict=True):
+            yield row, decode_completion(tokenizer, tokens, stop_ids, generation.max_new_tokens)
 
 
 def generate_vllm(
-    model, tokenizer, stop_ids, rows, prompt, max_new_tokens, *, enable_thinking=False,
+    model, tokenizer, stop_ids, rows, prompt, max_new_tokens,
+    *, enable_thinking, sampling, samples, seed,
 ):
     from vllm import SamplingParams
 
@@ -118,20 +151,35 @@ def generate_vllm(
     # 直接传入套用聊天模板后的 token ID，整项任务交给 vLLM 调度。
     inputs = encode_prompts(tokenizer, rows, prompt, enable_thinking)
     prompts = [{"prompt_token_ids": tokens} for tokens in inputs["input_ids"]]
-    sampling = SamplingParams(
-        temperature=0,
-        max_tokens=max_new_tokens,
+    stop_settings = dict(
         stop_token_ids=stop_ids,
         ignore_eos=True,  # EOS 和对话结束符均由上面的 stop_token_ids 指定。
         detokenize=False,
     )
-    outputs = model.generate(prompts, sampling_params=sampling)
+    if sampling is None:
+        params = SamplingParams(temperature=0, max_tokens=max_new_tokens, **stop_settings)
+    else:
+        context_length = model.llm_engine.model_config.max_model_len
+        params = [
+            SamplingParams(
+                n=samples,
+                seed=seed + index * samples,
+                max_tokens=response_budget(max_new_tokens, context_length, len(tokens)),
+                **sampling,
+                **stop_settings,
+            )
+            for index, tokens in enumerate(inputs["input_ids"])
+        ]
+    outputs = model.generate(prompts, sampling_params=params)
     for row, output in zip(rows, outputs, strict=True):
-        completion = output.outputs[0]
-        yield row, decode_completion(
-            tokenizer, completion.token_ids, stop_ids, max_new_tokens,
-            length_capped=completion.finish_reason == "length",
-        )
+        completions = sorted(output.outputs, key=lambda completion: completion.index)
+        if len(completions) != samples:
+            raise RuntimeError(f"vLLM 返回了 {len(completions)} 个回答，预期 {samples} 个")
+        for completion in completions:
+            yield row, decode_completion(
+                tokenizer, completion.token_ids, stop_ids, max_new_tokens,
+                length_capped=completion.finish_reason == "length",
+            )
 
 
 def write_json(path, data):
@@ -140,7 +188,7 @@ def write_json(path, data):
     )
 
 
-def evaluate_math(task, generate_rows, args):
+def evaluate_math(task, generate_rows, args, samples):
     repo, subset, split = MATH_TASKS[task]
     rows = load_dataset(repo, subset, split=split)
     if task == "olympiadbench":
@@ -155,6 +203,7 @@ def evaluate_math(task, generate_rows, args):
         for index, (row, generation) in enumerate(
             generate_rows(rows, math_prompt, args.math_max_new_tokens)
         ):
+            problem_index, sample_index = divmod(index, samples)
             answer = final_answer(generation["response"])
             passed = score_math(task, row, answer)
             correct += passed
@@ -162,7 +211,7 @@ def evaluate_math(task, generate_rows, args):
             truncated += generation["hit_length_limit"]
             result = {
                 "id": row.get(
-                    "id", row.get("problem_idx", row.get("unique_id", index))
+                    "id", row.get("problem_idx", row.get("unique_id", problem_index))
                 ),
                 "question": row.get("problem", row.get("question")),
                 "gold": row.get("answer", row.get("final_answer")),
@@ -170,40 +219,52 @@ def evaluate_math(task, generate_rows, args):
                 "correct": passed,
                 **generation,
             }
+            if args.protocol == "loopres":
+                result["sample_index"] = sample_index
             stream.write(json.dumps(result, ensure_ascii=False) + "\n")
 
-    return {
+    # 每道题采样次数相同，所有回答的正确率等于逐题平均的 pass@1。
+    total_samples = len(rows) * samples
+    metrics = {
         "dataset": repo,
         "subset": subset,
         "split": split,
         "correct": correct,
         "total": len(rows),
-        "accuracy": correct / len(rows),
+        "accuracy": correct / total_samples,
         "missing_answer": missing,
         "hit_length_limit": truncated,
     }
+    if args.protocol == "loopres":
+        metrics["pass@1"] = metrics["accuracy"]
+        metrics.update(samples_per_problem=samples, total_samples=total_samples)
+    return metrics
 
 
-def generate_code(task, generate_rows, args):
+def generate_code(task, generate_rows, args, samples):
     archive = CODE_TASKS[task]()
     rows = list(stream_jsonl(str(archive)))[: args.limit]
 
-    samples = args.output_dir / f"{task}.jsonl"
     truncated = 0
-    with samples.open("w", encoding="utf-8") as stream:
-        for row, generation in generate_rows(
-            rows, code_prompt, args.code_max_new_tokens
+    with (args.output_dir / f"{task}.jsonl").open("w", encoding="utf-8") as stream:
+        for index, (row, generation) in enumerate(
+            generate_rows(rows, code_prompt, args.code_max_new_tokens)
         ):
             solution = sanitize(generation["response"], entrypoint=row["entry_point"])
             truncated += generation["hit_length_limit"]
             result = {"task_id": row["task_id"], "solution": solution, **generation}
+            if args.protocol == "loopres":
+                result["sample_index"] = index % samples
             stream.write(json.dumps(result, ensure_ascii=False) + "\n")
 
-    return {
+    metrics = {
         "total": len(rows),
         "hit_length_limit": truncated,
         "status": "generated",
     }
+    if args.protocol == "loopres":
+        metrics.update(samples_per_problem=samples, total_samples=len(rows) * samples)
+    return metrics
 
 
 def main():
@@ -217,6 +278,10 @@ def main():
         help="生成后端，默认使用 Transformers",
     )
     parser.add_argument(
+        "--protocol", choices=("greedy", "loopres"), default="greedy",
+        help="评估设置，loopres 使用论文的 thinking 采样参数和每题采样次数",
+    )
+    parser.add_argument(
         "--tokenizer", help="指定 tokenizer，便于基础模型和微调模型共享对话模板"
     )
     parser.add_argument("--tasks", nargs="+", choices=tasks, default=tasks)
@@ -226,8 +291,16 @@ def main():
     parser.add_argument(
         "--batch-size", type=positive_integer, default=8, help="Transformers 的批大小"
     )
-    parser.add_argument("--math-max-new-tokens", type=positive_integer, default=4096)
-    parser.add_argument("--code-max-new-tokens", type=positive_integer, default=2048)
+    parser.add_argument(
+        "--math-max-new-tokens", type=positive_integer, help="贪心默认 4096，loopres 默认 32768"
+    )
+    parser.add_argument(
+        "--code-max-new-tokens", type=positive_integer, help="贪心默认 2048，loopres 默认 32768"
+    )
+    parser.add_argument(
+        "--samples-per-problem", type=positive_integer, help="覆盖 loopres 模式的每题采样次数"
+    )
+    parser.add_argument("--seed", type=int, default=0, help="采样随机种子，默认 0")
     parser.add_argument(
         "--thinking",
         dest="enable_thinking",
@@ -243,6 +316,17 @@ def main():
         "--generate-only", action="store_true", default=True, help=argparse.SUPPRESS
     )
     args = parser.parse_args()
+
+    use_loopres = args.protocol == "loopres"
+    if args.samples_per_problem is not None and not use_loopres:
+        parser.error("--samples-per-problem 需配合 --protocol loopres 使用")
+    if args.seed < 0:
+        parser.error("--seed 必须为非负整数")
+    sampling = LOOPRES_SAMPLING if use_loopres else None
+    args.math_max_new_tokens = args.math_max_new_tokens or (LOOPRES_MAX_NEW_TOKENS if use_loopres else 4096)
+    args.code_max_new_tokens = args.code_max_new_tokens or (LOOPRES_MAX_NEW_TOKENS if use_loopres else 2048)
+    if use_loopres and args.enable_thinking is None:
+        args.enable_thinking = True
 
     if args.backend == "vllm":
         try:
@@ -263,15 +347,16 @@ def main():
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True)
-    turn_end = configure_chat(tokenizer, thinking_switch=args.enable_thinking is not None)
-    tokenizer.padding_side = "left"
-    stop_ids = list(
-        dict.fromkeys(
-            token_id
-            for token_id in (tokenizer.eos_token_id, turn_end)
-            if token_id is not None
-        )
+    turn_end = configure_chat(
+        tokenizer,
+        thinking_switch=args.enable_thinking is not None,
+        prefer_model_template=use_loopres,
     )
+    tokenizer.padding_side = "left"
+    stop_tokens = [tokenizer.eos_token_id, turn_end]
+    if use_loopres:
+        stop_tokens.append(tokenizer.get_added_vocab().get("<|endoftext|>"))
+    stop_ids = list(dict.fromkeys(token for token in stop_tokens if token is not None))
     if args.backend == "vllm":
         model = LLM(
             model=args.model,
@@ -279,33 +364,32 @@ def main():
             dtype=str(dtype).removeprefix("torch."),
             generation_config="vllm",
         )
+        generate_batches = partial(generate_vllm, model, tokenizer, stop_ids, seed=args.seed)
     else:
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
-
-    def generate_rows(rows, prompt, max_new_tokens):
-        if args.backend == "vllm":
-            return generate_vllm(
-                model, tokenizer, stop_ids, rows, prompt, max_new_tokens,
-                enable_thinking=args.enable_thinking is True,
-            )
-        return generate(
-            model, tokenizer, stop_ids, rows, prompt, args.batch_size, max_new_tokens,
-            enable_thinking=args.enable_thinking is True,
-        )
+        generate_batches = partial(generate, model, tokenizer, stop_ids, batch_size=args.batch_size)
 
     summary = {
         "config": {
             **vars(args),
             "output_dir": str(args.output_dir),
             "dtype": str(dtype),
-            "decoding": "greedy",
+            "decoding": "sampling" if use_loopres else "greedy",
+            "sampling": sampling,
         },
         "results": {},
     }
     for task in dict.fromkeys(args.tasks):
         print(f"评估 {task}", flush=True)
+        samples = (args.samples_per_problem or LOOPRES_SAMPLES[task]) if use_loopres else 1
+        if use_loopres and args.backend == "transformers":
+            torch.manual_seed(args.seed)
+        generate_rows = partial(
+            generate_batches, enable_thinking=args.enable_thinking is True,
+            sampling=sampling, samples=samples,
+        )
         run_task = evaluate_math if task in MATH_TASKS else generate_code
-        metrics = run_task(task, generate_rows, args)
+        metrics = run_task(task, generate_rows, args, samples)
         summary["results"][task] = metrics
         write_json(args.output_dir / "summary.json", summary)
         print(json.dumps({task: metrics}, ensure_ascii=False), flush=True)
