@@ -97,7 +97,7 @@ CHAT_TEMPLATE = """\
 """
 
 
-def configure_chat(tokenizer):
+def configure_chat(tokenizer, *, thinking_switch=False):
     # 模型原有模板提供 assistant mask 时直接复用，例如本项目保存的 checkpoint。
     template = tokenizer.chat_template
     if isinstance(template, dict):
@@ -121,12 +121,26 @@ def configure_chat(tokenizer):
             "\n",
         )
 
+    project_template = (
+        CHAT_TEMPLATE.replace("BOS", bos)
+        .replace("HEADER", repr(header))
+        .replace("TURN_END", repr(turn_end) if turn_end else "eos_token")
+        .replace("SEPARATOR", repr(separator))
+    )
     if not re.search(r"{%[-+]?\s*generation\s*[-+]?%}", template or ""):
-        tokenizer.chat_template = (
-            CHAT_TEMPLATE.replace("BOS", bos)
-            .replace("HEADER", repr(header))
-            .replace("TURN_END", repr(turn_end) if turn_end else "eos_token")
-            .replace("SEPARATOR", repr(separator))
+        template = tokenizer.chat_template = project_template
+
+    if (
+        thinking_switch
+        and template == project_template
+        and turn_end == "<|im_end|>"
+        and {"<think>", "</think>"} <= vocab.keys()
+    ):
+        # 旧 checkpoint 也保存了本项目模板。关闭 thinking 时补上 Qwen3 的空思考段。
+        tokenizer.chat_template = template + (
+            "{%- if add_generation_prompt and enable_thinking is false -%}"
+            "{{- '<think>\\n\\n</think>\\n\\n' -}}"
+            "{%- endif -%}"
         )
 
     if tokenizer.pad_token is None:

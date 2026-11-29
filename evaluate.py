@@ -53,7 +53,10 @@ def code_prompt(row):
 
 
 @torch.inference_mode()
-def generate(model, tokenizer, stop_ids, rows, prompt, batch_size, max_new_tokens):
+def generate(
+    model, tokenizer, stop_ids, rows, prompt, batch_size, max_new_tokens,
+    *, enable_thinking=False,
+):
     generation = GenerationConfig(
         do_sample=False,
         use_cache=True,
@@ -70,7 +73,7 @@ def generate(model, tokenizer, stop_ids, rows, prompt, batch_size, max_new_token
             chats,
             tokenize=True,
             add_generation_prompt=True,
-            enable_thinking=False,
+            enable_thinking=enable_thinking,
             padding=True,
             return_dict=True,
             return_tensors="pt",
@@ -187,6 +190,13 @@ def main():
     parser.add_argument("--math-max-new-tokens", type=positive_integer, default=4096)
     parser.add_argument("--code-max-new-tokens", type=positive_integer, default=2048)
     parser.add_argument(
+        "--thinking",
+        dest="enable_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="切换支持该开关的模型的 thinking 模式，省略时沿用旧评估行为",
+    )
+    parser.add_argument(
         "--limit", type=positive_integer, help="每项最多评估多少题，用于试跑"
     )
     # 旧命令中的 --generate-only 仍可使用。
@@ -204,7 +214,7 @@ def main():
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True)
-    turn_end = configure_chat(tokenizer)
+    turn_end = configure_chat(tokenizer, thinking_switch=args.enable_thinking is not None)
     tokenizer.padding_side = "left"
     stop_ids = list(
         dict.fromkeys(
@@ -219,7 +229,8 @@ def main():
 
     def generate_rows(rows, prompt, max_new_tokens):
         return generate(
-            model, tokenizer, stop_ids, rows, prompt, args.batch_size, max_new_tokens
+            model, tokenizer, stop_ids, rows, prompt, args.batch_size, max_new_tokens,
+            enable_thinking=args.enable_thinking is True,
         )
 
     summary = {
