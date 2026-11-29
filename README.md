@@ -110,7 +110,7 @@ python evaluate.py --model outputs/qwen3-math-sft/checkpoint-250 \
   --output-dir outputs/eval-checkpoint-250-math
 ```
 
-数学评估使用 AIME25、AIME26、AMC23、MATH500 和 OlympiadBench 的英文纯文本开放数学子集 `OE_TO_maths_en_COMP`。AIME 按最终整数精确比较，AMC23、MATH500 和 OlympiadBench 使用 Math-Verify。OlympiadBench 多答案题要求全部匹配，采用本项目的 Math-Verify 判分口径。 [Math-Verify](https://github.com/huggingface/Math-Verify) · [OlympiadBench 子集](https://huggingface.co/datasets/Hothan/OlympiadBench/viewer/OE_TO_maths_en_COMP)
+数学评估使用 AIME25、AIME26、AMC23、MATH500 和 OlympiadBench 的英文纯文本开放数学子集 `OE_TO_maths_en_COMP`。贪心和采样模式都用 LoopRes 的 Math-Verify 规则解析整段生成（含 thinking），优先提取 `\boxed{}`，再与参考答案判断等价。OlympiadBench 的参考答案列表拼接后交给 Math-Verify。`summary.json` 的 `config.math_grader` 记录判分规则。 [LoopRes 判分代码](https://github.com/NUS-HPC-AI-Lab/LoopRes/blob/main/scripts/tasks/utils.py) · [OlympiadBench 子集](https://huggingface.co/datasets/Hothan/OlympiadBench/viewer/OE_TO_maths_en_COMP)
 
 HumanEval+ 和 MBPP+ 只生成兼容 EvalPlus 的 JSONL，可在没有 Docker 的服务器上运行。省略 `--tasks` 会运行所有七项，直接判分数学题并导出代码生成结果。加 `--limit 2` 可先查看每项的前两题输出。需要计算 Plus pass@1 时，将完整 JSONL 交给隔离环境中的 EvalPlus 判分。 [EvalPlus](https://github.com/evalplus/evalplus/blob/master/docs/cli.md#code-evaluation)
 
@@ -122,7 +122,7 @@ python evaluate.py --model outputs/qwen3-math-sft \
 
 每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。默认使用 zero-shot 贪心生成，数学和代码的生成长度上限分别为 4096 和 2048。可用 `--batch-size`、`--math-max-new-tokens` 和 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。
 
-评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式。贪心模式下省略这两个选项会沿用历史评估行为。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
+评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式。贪心模式下省略这两个选项会沿用历史提示词格式。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
 
 ### 按 LoopRes 设置采样
 
@@ -137,7 +137,7 @@ python evaluate.py --backend vllm --protocol loopres \
 
 可加 `--limit 2 --samples-per-problem 2 --math-max-new-tokens 4096` 缩小试跑，`--seed` 默认值为 0。生成预算会受模型上下文窗口约束。vLLM 按每题的题面长度预留空间，Transformers 按批内最长题面预留空间。
 
-数学 `pass@1` 按每题各次采样的平均正确率计算，再对题目取平均。`total` 是题数，`total_samples` 是回答总数，`correct`、`missing_answer` 和 `hit_length_limit` 按回答计数。JSONL 为每次采样写一行，并用 `sample_index` 标记题内序号。代码题继续导出 EvalPlus JSONL，同一 `task_id` 可有多条回答。本预设沿用项目的题面、数据集与判分实现，适合在同一设置下比较 Base 和 SFT。
+数学 `pass@1` 按每题各次采样的平均正确率计算，再对题目取平均。`total` 是题数，`total_samples` 是回答总数，`correct`、`missing_answer` 和 `hit_length_limit` 按回答计数。JSONL 为每次采样写一行，并用 `sample_index` 标记题内序号。代码题继续导出 EvalPlus JSONL，同一 `task_id` 可有多条回答。
 
 ### 用 vLLM 加速生成
 

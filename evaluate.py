@@ -13,7 +13,7 @@ from evalplus.sanitize import sanitize
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
-from eval_math import final_answer, score_math
+from eval_math import score_loopres
 from sft_data import configure_chat
 
 
@@ -51,9 +51,9 @@ def positive_integer(value):
 
 def math_prompt(row):
     question = row.get("problem", row.get("question"))
-    instruction = r"Put your final answer in \boxed{...}."
+    instruction = r"Please reason step by step, and put your final answer within \boxed{}."
     if row.get("is_multiple_answer"):
-        instruction = r"Put all final answers in one \boxed{...}, separated by commas."
+        instruction = r"Please reason step by step, and put all final answers in one \boxed{}, separated by commas."
     if row.get("unit"):
         instruction += " Keep the unit outside the box."
     return f"{question}\n\n{instruction}"
@@ -193,19 +193,20 @@ def evaluate_math(task, generate_rows, args, samples):
     rows = load_dataset(repo, subset, split=split)
     if task == "olympiadbench":
         rows = rows.select_columns(
-            ["id", "question", "final_answer", "is_multiple_answer", "unit", "error"]
+            ["id", "question", "final_answer", "is_multiple_answer", "unit"]
         )
     if args.limit:
         rows = rows.select(range(min(args.limit, len(rows))))
 
+    use_loopres = args.protocol == "loopres"
     correct = missing = truncated = 0
     with (args.output_dir / f"{task}.jsonl").open("w", encoding="utf-8") as stream:
         for index, (row, generation) in enumerate(
             generate_rows(rows, math_prompt, args.math_max_new_tokens)
         ):
             problem_index, sample_index = divmod(index, samples)
-            answer = final_answer(generation["response"])
-            passed = score_math(task, row, answer)
+            gold = row.get("answer", row.get("final_answer"))
+            answer, passed = score_loopres(gold, generation["response"])
             correct += passed
             missing += answer is None
             truncated += generation["hit_length_limit"]
@@ -214,12 +215,12 @@ def evaluate_math(task, generate_rows, args, samples):
                     "id", row.get("problem_idx", row.get("unique_id", problem_index))
                 ),
                 "question": row.get("problem", row.get("question")),
-                "gold": row.get("answer", row.get("final_answer")),
+                "gold": gold,
                 "answer": answer,
                 "correct": passed,
                 **generation,
             }
-            if args.protocol == "loopres":
+            if use_loopres:
                 result["sample_index"] = sample_index
             stream.write(json.dumps(result, ensure_ascii=False) + "\n")
 
@@ -235,7 +236,7 @@ def evaluate_math(task, generate_rows, args, samples):
         "missing_answer": missing,
         "hit_length_limit": truncated,
     }
-    if args.protocol == "loopres":
+    if use_loopres:
         metrics["pass@1"] = metrics["accuracy"]
         metrics.update(samples_per_problem=samples, total_samples=total_samples)
     return metrics
@@ -279,7 +280,7 @@ def main():
     )
     parser.add_argument(
         "--protocol", choices=("greedy", "loopres"), default="greedy",
-        help="评估设置，loopres 使用论文的 thinking 采样参数和每题采样次数",
+        help="解码设置，loopres 使用论文的采样参数和每题采样次数",
     )
     parser.add_argument(
         "--tokenizer", help="指定 tokenizer，便于基础模型和微调模型共享对话模板"
@@ -376,6 +377,7 @@ def main():
             "dtype": str(dtype),
             "decoding": "sampling" if use_loopres else "greedy",
             "sampling": sampling,
+            "math_grader": "loopres",
         },
         "results": {},
     }
