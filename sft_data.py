@@ -172,8 +172,8 @@ def selected_examples(
     skip_overlong=False,
 ):
     """按训练规则筛选，同时保留原始行供导出。"""
-    if max_samples < 1 or max_seq_length < 2:
-        raise ValueError("max_samples 至少为 1，max_seq_length 至少为 2")
+    if (max_samples is not None and max_samples < 1) or max_seq_length < 2:
+        raise ValueError("max_samples 须为 null 或至少为 1，max_seq_length 至少为 2")
 
     count = 0
     # 取满样本即关闭流，训练和导出使用相同的读取顺序和截断规则。
@@ -212,6 +212,9 @@ def selected_examples(
                 return
 
     dataset_name = local_path or f"{subset}/{split}"
-    raise ValueError(
-        f"{dataset_name} 只有 {count} 条可训练样本，少于 max_samples={max_samples}"
-    )
+    if max_samples is not None:
+        raise ValueError(
+            f"{dataset_name} 只有 {count} 条可训练样本，少于 max_samples={max_samples}"
+        )
+    if count == 0:
+        raise ValueError(f"{dataset_name} 没有符合条件的可训练样本")

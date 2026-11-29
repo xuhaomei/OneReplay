@@ -26,16 +26,17 @@ def export_subset(config, output):
         prefix=f".{output.name}.",
         delete=False,
     )
+    count = 0
     try:
         with temporary, closing(selected_examples(tokenizer, **data)) as samples:
-            for row, _ in samples:
+            for count, (row, _) in enumerate(samples, start=1):
                 temporary.write(json.dumps(row, ensure_ascii=False) + "\n")
-        # 取满样本后再发布文件，同时避免覆盖并行任务已经写好的文件。
+        # 导出成功后再发布文件，同时避免覆盖并行任务已经写好的文件。
         output.hardlink_to(temporary.name)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
 
-    print(f"已保存 {data['max_samples']} 条样本到 {output}")
+    print(f"已保存 {count} 条样本到 {output}")
 
 
 if __name__ == "__main__":

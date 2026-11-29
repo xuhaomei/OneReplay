@@ -50,7 +50,7 @@ python train.py --config configs/sft.yaml \
 | [AM-Qwen3-Distilled](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled) | `am` | `math` 或 `code` | `train` |
 | [LoopRes-Qwen3-SFT 的 Qwen3-8B 子集](https://huggingface.co/datasets/oahzxl/LoopRes-Qwen3-SFT) | `loopres` | `math` 或 `code` | `train` |
 
-脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。取满前 20,000 条可训练样本后停止读取，分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
+脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。默认取前 20,000 条可训练样本，`dataset.max_samples: null` 会读取所选子集的全部可训练样本。分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
 
 默认 20,000 条全部用于训练。将 `dataset.validation_ratio` 设为 `0.05` 会按 `training.seed` 划分为 19,000 条训练和 1,000 条验证样本。将 `training.eval_strategy` 设为 `epoch` 可每轮计算一次验证 loss。
 
@@ -84,6 +84,10 @@ dataset:
 ```
 
 `source: loopres` 使用 Qwen3-8B 教师的回复，对远程数据和本地 JSONL 都按 `domain` 筛选。教师回复中的 thinking 和最终答案一起参与监督。对照已有的 UltraData 4K-complete 训练时，可以把 `max_samples` 设为相同的 16,888，并设置独立的 `training.output_dir`。
+
+要训练全部能放进 16K 的 LoopRes 数学样本，沿用上例的 `source: loopres`、`subset: math`、`split: train` 和 `skip_overlong: true`，将 `max_samples` 改为 `null`、`max_seq_length` 改为 `16384`。先导出时请用新的 `local_path`，例如 `data/loopres-qwen3-8b-math-full-16k.jsonl`，然后用同一配置训练。也可以把 `local_path` 设为 `null`，直接训练。已有的 2 万条导出文件只包含当时导出的样本。
+
+要完整训练一轮，设置 `training.num_train_epochs: 1`、`training.max_steps: -1` 和新的 `training.output_dir`。论文使用数学与代码混合数据以及序列 packing，这里的配置用于数学子集的单独实验。 [LoopRes 论文 §3.1](https://arxiv.org/html/2611.31094v1#S3.SS1)
 
 ## 更换模型或继续训练
 
