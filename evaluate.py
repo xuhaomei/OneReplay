@@ -1,15 +1,21 @@
 import argparse
+import ast
+import gzip
 import json
+import os
+import re
 from functools import partial
 from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from textwrap import dedent
+from urllib.request import urlopen
 
 import torch
 from datasets import load_dataset
-from evalplus.data.humaneval import _ready_human_eval_plus_path
-from evalplus.data.mbpp import _ready_mbpp_plus_path
-from evalplus.data.utils import stream_jsonl
-from evalplus.sanitize import sanitize
+from evalplus.data.humaneval import HUMANEVAL_PLUS_VERSION
+from evalplus.data.mbpp import MBPP_PLUS_VERSION
+from evalplus.data.utils import get_dataset_metadata, stream_jsonl
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
@@ -25,9 +31,13 @@ MATH_TASKS = {
     "math500": ("HuggingFaceH4/MATH-500", None, "test"),
 }
 CODE_TASKS = {
-    "humaneval_plus": _ready_human_eval_plus_path,
-    "mbpp_plus": _ready_mbpp_plus_path,
+    "humaneval_plus": ("HumanEvalPlus", HUMANEVAL_PLUS_VERSION, "HUMANEVAL_OVERRIDE_PATH"),
+    "mbpp_plus": ("MbppPlus", MBPP_PLUS_VERSION, "MBPP_OVERRIDE_PATH"),
 }
+CODE_BLOCK = re.compile(
+    r"^[ \t]*```([^`\r\n]*)\r?\n(.*?)(?:^[ \t]*```[ \t]*\r?$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 # LoopRes 附录 A.5 和官方 configs/eval.yaml 中 Qwen3-1.7B 的设置。
 LOOPRES_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 LOOPRES_MAX_NEW_TOKENS = 32768
@@ -60,10 +70,37 @@ def math_prompt(row):
 
 
 def code_prompt(row):
+    if row.get("assertion"):
+        return (
+            f"Implement {row['entry_point']} in Python. Match the function name and arguments "
+            "in the examples and return the full implementation in one Python code block.\n\n"
+            f"{row['prompt']}\n\nExamples:\n{row['assertion'].strip()}"
+        )
     return (
         "Complete the Python function below. Keep its signature and return the full "
         f"implementation in one Python code block.\n\n{row['prompt']}"
     )
+
+
+def extract_solution(response, entrypoint):
+    # 优先使用最终回答中的实现。缺少最终答案时也检查推理中的代码块。
+    for text in reversed(response.rsplit("</think>", 1)):
+        blocks = [
+            body for language, body in CODE_BLOCK.findall(text)
+            if language.strip().lower() in {"", "python", "python3", "py"}
+        ]
+        for candidate in [*reversed(blocks), text]:
+            code = dedent(candidate).strip()
+            try:
+                module = ast.parse(code)
+            except SyntaxError:
+                continue
+            if any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == entrypoint
+                for node in module.body
+            ):
+                return code
+    return ""
 
 
 def encode_prompts(tokenizer, rows, prompt, enable_thinking, *, padding=False):
@@ -242,16 +279,56 @@ def evaluate_math(task, generate_rows, args, samples):
     return metrics
 
 
-def generate_code(task, generate_rows, args, samples):
-    archive = CODE_TASKS[task]()
-    rows = list(stream_jsonl(str(archive)))[: args.limit]
+def code_dataset_path(task):
+    name, version, override = CODE_TASKS[task]
+    local_path = os.environ.get(override)
+    if local_path:
+        return Path(local_path).expanduser()
 
-    truncated = 0
-    with (args.output_dir / f"{task}.jsonl").open("w", encoding="utf-8") as stream:
+    url, cache_path = get_dataset_metadata(name, version, mini=False)
+    path = Path(cache_path)
+    if path.exists():
+        return path
+
+    print(f"下载 {task} 题库 {url}", flush=True)
+    try:
+        with urlopen(url, timeout=60) as response:
+            data = gzip.decompress(response.read())
+    except (OSError, EOFError) as exc:
+        raise RuntimeError(f"下载 {task} 失败，可用 {override} 指定本地 .jsonl 或 .jsonl.gz") from exc
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
+def generate_code(task, generate_rows, args, samples):
+    archive = code_dataset_path(task)
+    print(f"读取 {task} 题库 {archive}", flush=True)
+    rows = list(islice(stream_jsonl(str(archive)), args.limit))
+    if not rows:
+        raise ValueError(f"{archive} 中没有评估题目")
+    print(
+        f"生成 {task}，{len(rows)} 题 × {samples} 次，每次最多 {args.code_max_new_tokens} tokens",
+        flush=True,
+    )
+
+    missing = truncated = 0
+    output = args.output_dir / f"{task}.jsonl"
+    with output.open("w", encoding="utf-8", buffering=1) as stream:
         for index, (row, generation) in enumerate(
             generate_rows(rows, code_prompt, args.code_max_new_tokens)
         ):
-            solution = sanitize(generation["response"], entrypoint=row["entry_point"])
+            if index == 0:
+                print(f"提取代码并写入 {output}", flush=True)
+            solution = extract_solution(generation["response"], row["entry_point"])
+            missing += not solution
             truncated += generation["hit_length_limit"]
             result = {"task_id": row["task_id"], "solution": solution, **generation}
             if args.protocol == "loopres":
@@ -260,6 +337,7 @@ def generate_code(task, generate_rows, args, samples):
 
     metrics = {
         "total": len(rows),
+        "missing_solution": missing,
         "hit_length_limit": truncated,
         "status": "generated",
     }

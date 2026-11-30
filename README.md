@@ -124,6 +124,8 @@ python evaluate.py --model outputs/qwen3-math-sft \
   --output-dir outputs/eval-sft-code
 ```
 
+代码任务会分别打印题库读取或下载、生成、提取和写入的阶段。首次运行会从 EvalPlus 的 GitHub Release 下载题库，网络操作设置了 60 秒超时。服务器无法访问 GitHub 时，可以把官方题库文件传到服务器，通过 `HUMANEVAL_OVERRIDE_PATH` 和 `MBPP_OVERRIDE_PATH` 指定各自的本地 `.jsonl` 或 `.jsonl.gz`。`missing_solution` 统计未提取到包含指定函数的 Python 实现的回复，JSONL 仍保存其原始 `response`。 [HumanEval+ 题库](https://github.com/evalplus/humanevalplus_release/releases/tag/v0.1.10) · [MBPP+ 题库](https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0)
+
 每次运行使用一个新输出目录。`summary.json` 记录生成设置、数学准确率和代码生成状态。各任务的 JSONL 包含模型原始输出和提取结果，代码文件额外包含 EvalPlus 所需的 `task_id` 和 `solution`。默认使用 zero-shot 贪心生成，数学和代码的生成长度上限分别为 4096 和 2048。可用 `--batch-size`、`--math-max-new-tokens` 和 `--code-max-new-tokens` 调整运行设置。对比同一模型微调前后的表现时，两次运行可通过 `--tokenizer` 指向同一个 SFT tokenizer，以共享聊天模板。
 
 评估 Qwen3 时可用 `--thinking` 或 `--no-thinking` 显式切换模式。贪心模式下省略这两个选项会沿用历史提示词格式。`--no-thinking` 使用 Qwen3 原生模板的空 thinking 前缀，也适用于本项目已保存的 checkpoint。
