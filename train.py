@@ -92,7 +92,7 @@ def training_samples(tokenizer, data):
     )
 
 
-def train(config):
+def train(config, *, prepare_dataset=None):
     data = config["dataset"].copy()
     streaming = data.pop("streaming", False)
     validation_ratio = data.pop("validation_ratio", 0)
@@ -161,7 +161,11 @@ def train(config):
         train_data = samples.shuffle(seed=shuffle_seed, buffer_size=128).repeat(None)
     else:
         with args.main_process_first(desc="prepare SFT dataset"):
-            train_data = training_samples(tokenizer, data)
+            train_data = (
+                training_samples(tokenizer, data)
+                if prepare_dataset is None
+                else prepare_dataset(tokenizer, data, args)
+            )
             if validation_ratio:
                 partitions = train_data.train_test_split(
                     test_size=validation_ratio, seed=args.seed
@@ -192,8 +196,8 @@ def train(config):
     trainer.save_model()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="对 Hugging Face 因果语言模型进行 SFT")
+def training_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=Path("configs/sft.yaml"))
     parser.add_argument(
         "--set",
@@ -203,11 +207,19 @@ if __name__ == "__main__":
         metavar="KEY=VALUE",
         help="覆盖 YAML 配置，可重复使用，例如 --set dataset.subset=code",
     )
-    cli_args = parser.parse_args()
-    with cli_args.config.open(encoding="utf-8") as config_file:
+    return parser
+
+
+def load_training_config(parser, args):
+    with args.config.open(encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)
     try:
-        apply_overrides(config, cli_args.overrides)
+        apply_overrides(config, args.overrides)
     except ValueError as error:
         parser.error(str(error))
-    train(config)
+    return config
+
+
+if __name__ == "__main__":
+    parser = training_parser("对 Hugging Face 因果语言模型进行 SFT")
+    train(load_training_config(parser, parser.parse_args()))

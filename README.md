@@ -42,7 +42,7 @@ python train.py --config configs/sft.yaml \
 
 ## 选择数据集和 split
 
-编辑 `configs/sft.yaml` 的 `dataset` 段。每次训练选择一个来源、一个子集和一个上游 split。
+编辑 `configs/sft.yaml` 的 `dataset` 段。使用 `train.py` 时，每次训练选择一个来源、一个子集和一个上游 split。
 
 | 数据集 | `source` | `subset` | `split` |
 | --- | --- | --- | --- |
@@ -66,6 +66,22 @@ python train.py --config configs/sft.yaml \
 ```
 
 `training.max_steps` 是优化器更新次数。若在达到步数前读到数据末尾，就从头继续读取。`dataset.max_samples` 仍是每遍最多选取的样本数，设为 `null` 时可读完整个所选子集。流式模式使用 `dataset.validation_ratio=0`、`training.eval_strategy=no` 和 `training.group_by_length=false`。统计吞吐可用 `training.include_num_input_tokens_seen=non_padding`。
+
+### 混合训练 code + n% math
+
+`train_mixed.py` 使用配置中同一来源、同一 split 的 code 和 math 子集。下面用全部符合条件的 code 和 10% 的可训练 math 样本训练。
+
+```bash
+python train_mixed.py --config configs/sft.yaml --math-percent 10 \
+  --set dataset.max_samples=null \
+  --set training.output_dir=outputs/qwen3-code-math10-sft
+```
+
+`--math-percent` 接受 0 到 100 的整数。先用配置中的分词和长度规则筛选两个子集，再从可训练的 math 样本中等概率、无放回地抽取指定比例，条数向下取整。抽样使用 `training.data_seed`，未设置时使用 `training.seed`。设为 0 时只读取 code，设为 100 时使用两个子集的全部已筛选样本。如果保留 `dataset.max_samples=20000`，code 和 math 的样本池各取前 20,000 条可训练样本，10% 即抽取 2,000 条 math。
+
+本地 JSONL 可分别通过 `--set dataset.code_path=data/ultradata-code-no_think.jsonl` 和 `--set dataset.math_path=data/ultradata-math-no_think.jsonl` 指定，路径为 `null` 时从 Hugging Face 读取对应子集。已有的 `dataset.local_path` 会用于 `dataset.subset` 所指的子集，专用路径优先。
+
+混合训练使用 `dataset.streaming=false`，分词后的样本仍可复用缓存。开启 `dataset.validation_ratio` 时，在合并后从总样本中划分验证集。训练日志会打印划分前的 code 和 math 样本数。
 
 ## 保存子集并使用本地数据训练
 
