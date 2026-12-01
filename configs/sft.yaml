@@ -9,13 +9,15 @@ dataset:
   split: no_think                # ultradata: think | no_think，am 和 loopres: train
   local_path: null               # 填写 JSONL 路径后，导出写到这里，训练也从这里读取。
   max_samples: 20000              # null 时读取所选子集的全部可训练样本。
-  max_seq_length: 2048
+  max_seq_length: 16384
   skip_overlong: false           # true 时跳过超长对话，保留完整解答和结束符。
   validation_ratio: 0.0         # 例如 0.05 会从总共 2 万条里留出 1000 条验证数据。
   # revision: main              # 可填写数据集 commit SHA，固定数据版本。
 
 training:
   output_dir: outputs/qwen3-math-sft
+  attn_implementation: null     # 可选。启用 FlashAttention-2 时填 flash_attention_2。
+  use_cache: null                # false 关闭 loss 前向的 KV cache，null 沿用模型设置。
   num_train_epochs: 1
   learning_rate: 3.0e-5
   adam_beta1: 0.9
@@ -28,7 +30,7 @@ training:
     min_lr_rate: 0.1
   per_device_train_batch_size: 1
   per_device_eval_batch_size: 1
-  gradient_accumulation_steps: 4
+  gradient_accumulation_steps: 16
   gradient_checkpointing: false
   bf16: true                    # 支持 BF16 的 GPU 上可改为 true。
   seed: 42

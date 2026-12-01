@@ -16,6 +16,20 @@ from transformers import (
 from sft_data import load_sft_tokenizer, selected_examples
 
 
+class SFTTrainer(Trainer):
+    def __init__(self, *args, use_cache=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.use_cache = use_cache
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        # 只控制 loss 的前向，让模型配置和生成配置保留原来的缓存设置。
+        if self.use_cache is not None:
+            inputs = {**inputs, "use_cache": self.use_cache}
+        return super().compute_loss(
+            model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+        )
+
+
 def apply_overrides(config, overrides):
     for override in overrides:
         key, separator, raw_value = override.partition("=")
@@ -70,7 +84,12 @@ def training_samples(tokenizer, data):
 
 
 def train(config):
-    args = TrainingArguments(**config["training"])
+    training = config["training"].copy()
+    attn_implementation = training.pop("attn_implementation", None)
+    use_cache = training.pop("use_cache", None)
+    if use_cache is not None and not isinstance(use_cache, bool):
+        raise ValueError("training.use_cache 必须是 true、false 或 null")
+    args = TrainingArguments(**training)
     if args.process_index == 0:
         # 只修改日志副本，训练仍使用传入的配置。
         display_config = {**config, "training": config["training"].copy()}
@@ -85,7 +104,10 @@ def train(config):
     resume_from = config.get("resume_from_checkpoint")
     model_path = resume_from or config["model_name_or_path"]
     tokenizer, turn_end_id = load_sft_tokenizer(config)
-    model = AutoModelForCausalLM.from_pretrained(model_path)
+    model_kwargs = {}
+    if attn_implementation is not None:
+        model_kwargs["attn_implementation"] = attn_implementation
+    model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
     model.config.pad_token_id = model.generation_config.pad_token_id = (
         tokenizer.pad_token_id
     )
@@ -115,9 +137,10 @@ def train(config):
             f"训练样本 {len(train_data)} 条，验证样本 {len(eval_data) if eval_data is not None else 0} 条"
         )
 
-    trainer = Trainer(
+    trainer = SFTTrainer(
         model=model,
         args=args,
+        use_cache=use_cache,
         train_dataset=train_data,
         eval_dataset=eval_data,
         processing_class=tokenizer,

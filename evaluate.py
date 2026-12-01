@@ -62,10 +62,6 @@ def positive_integer(value):
 def math_prompt(row):
     question = row.get("problem", row.get("question"))
     instruction = r"Please reason step by step, and put your final answer within \boxed{}."
-    if row.get("is_multiple_answer"):
-        instruction = r"Please reason step by step, and put all final answers in one \boxed{}, separated by commas."
-    if row.get("unit"):
-        instruction += " Keep the unit outside the box."
     return f"{question}\n\n{instruction}"
 
 
