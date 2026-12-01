@@ -50,9 +50,22 @@ python train.py --config configs/sft.yaml \
 | [AM-Qwen3-Distilled](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled) | `am` | `math` 或 `code` | `train` |
 | [LoopRes-Qwen3-SFT 的 Qwen3-8B 子集](https://huggingface.co/datasets/oahzxl/LoopRes-Qwen3-SFT) | `loopres` | `math` 或 `code` | `train` |
 
-脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。默认取前 20,000 条可训练样本，`dataset.max_samples: null` 会读取所选子集的全部可训练样本。分词结果写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
+脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。默认取前 20,000 条可训练样本，`dataset.max_samples: null` 会读取所选子集的全部可训练样本。分词结果默认写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
 
 默认 20,000 条全部用于训练。将 `dataset.validation_ratio` 设为 `0.05` 会按 `training.seed` 划分为 19,000 条训练和 1,000 条验证样本。将 `training.eval_strategy` 设为 `epoch` 可每轮计算一次验证 loss。
+
+### 边分词边训练
+
+开启流式模式后，DataLoader 默认用一个 CPU worker 逐批读取、分词和预取，在训练前填充最多 128 条样本的打乱缓冲。分词结果随用随取，下一轮读取时重新分词。
+
+```bash
+python train.py --config configs/sft.yaml \
+  --set dataset.streaming=true \
+  --set training.max_steps=100 \
+  --set training.output_dir=outputs/qwen3-math-sft-streaming
+```
+
+`training.max_steps` 是优化器更新次数。若在达到步数前读到数据末尾，就从头继续读取。`dataset.max_samples` 仍是每遍最多选取的样本数，设为 `null` 时可读完整个所选子集。流式模式使用 `dataset.validation_ratio=0`、`training.eval_strategy=no` 和 `training.group_by_length=false`。统计吞吐可用 `training.include_num_input_tokens_seen=non_padding`。
 
 ## 保存子集并使用本地数据训练
 

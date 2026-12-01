@@ -8,8 +8,10 @@ dataset:
   subset: math                   # math | code
   split: no_think                # ultradata: think | no_think，am 和 loopres: train
   local_path: null               # 填写 JSONL 路径后，导出写到这里，训练也从这里读取。
+  streaming: false              # true 时边分词边训练，按 training.max_steps 停止。
   max_samples: 20000              # null 时读取所选子集的全部可训练样本。
   max_seq_length: 16384
+  tokenize_batch_size: 32        # 每批分词的对话数，仅影响预处理速度和 CPU 内存。
   skip_overlong: false           # true 时跳过超长对话，保留完整解答和结束符。
   validation_ratio: 0.0         # 例如 0.05 会从总共 2 万条里留出 1000 条验证数据。
   # revision: main              # 可填写数据集 commit SHA，固定数据版本。

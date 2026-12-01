@@ -15,6 +15,7 @@ def export_subset(config, output):
 
     data = config["dataset"].copy()
     data.pop("local_path", None)
+    data.pop("streaming", None)
     data.pop("validation_ratio", None)
     tokenizer, _ = load_sft_tokenizer(config)
 

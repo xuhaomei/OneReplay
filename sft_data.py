@@ -1,10 +1,19 @@
 import json
 import re
 from contextlib import closing
+from itertools import islice
 from pathlib import Path
 
 from huggingface_hub import HfFileSystem
 from transformers import AutoTokenizer
+
+
+DEFAULT_TOKENIZE_BATCH_SIZE = 32
+
+
+def validate_tokenize_batch_size(batch_size):
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("dataset.tokenize_batch_size 必须是正整数")
 
 
 def read_jsonl(stream):
@@ -160,6 +169,16 @@ def load_sft_tokenizer(config):
     return tokenizer, configure_chat(tokenizer)
 
 
+def answered_conversations(rows, source):
+    for row in rows:
+        messages = to_messages(row, source)
+        if any(
+            turn["role"] == "assistant" and turn["content"].strip()
+            for turn in messages
+        ):
+            yield row, messages
+
+
 def selected_examples(
     tokenizer,
     max_samples,
@@ -170,46 +189,50 @@ def selected_examples(
     revision="main",
     local_path=None,
     skip_overlong=False,
+    tokenize_batch_size=DEFAULT_TOKENIZE_BATCH_SIZE,
 ):
     """按训练规则筛选，同时保留原始行供导出。"""
     if (max_samples is not None and max_samples < 1) or max_seq_length < 2:
         raise ValueError("max_samples 须为 null 或至少为 1，max_seq_length 至少为 2")
+    validate_tokenize_batch_size(tokenize_batch_size)
 
     count = 0
     # 取满样本即关闭流，训练和导出使用相同的读取顺序和截断规则。
     with closing(read_rows(source, subset, split, revision, local_path)) as rows:
-        for row in rows:
-            messages = to_messages(row, source)
-            if not any(
-                turn["role"] == "assistant" and turn["content"].strip()
-                for turn in messages
-            ):
-                continue
+        conversations = answered_conversations(rows, source)
+        while True:
+            batch_size = tokenize_batch_size
+            if max_samples is not None:
+                batch_size = min(batch_size, max_samples - count)
+            batch = list(islice(conversations, batch_size))
+            if not batch:
+                break
 
             encoded = tokenizer.apply_chat_template(
-                messages,
+                [messages for _, messages in batch],
                 truncation=not skip_overlong,
                 max_length=None if skip_overlong else max_seq_length,
                 return_dict=True,
                 return_assistant_tokens_mask=True,
             )
-            input_ids = encoded["input_ids"]
-            assistant_mask = encoded["assistant_masks"]
-            # 完整模式按整段对话计长，超限就跳过以保留答案和结束符。
-            if len(input_ids) > max_seq_length:
-                continue
-            # 因果 LM 的首个 token 没有预测目标。跳过截断后没有可监督回答的样本。
-            if not any(assistant_mask[1:]):
-                continue
-            labels = [
-                token if supervised else -100
-                for token, supervised in zip(input_ids, assistant_mask)
-            ]
-            yield row, {"input_ids": input_ids, "labels": labels}
+            for (row, _), input_ids, assistant_mask in zip(
+                batch, encoded["input_ids"], encoded["assistant_masks"], strict=True
+            ):
+                # 完整模式按整段对话计长，超限就跳过以保留答案和结束符。
+                if len(input_ids) > max_seq_length:
+                    continue
+                # 因果 LM 的首个 token 没有预测目标。跳过截断后没有可监督回答的样本。
+                if not any(assistant_mask[1:]):
+                    continue
+                labels = [
+                    token if supervised else -100
+                    for token, supervised in zip(input_ids, assistant_mask)
+                ]
+                yield row, {"input_ids": input_ids, "labels": labels}
 
-            count += 1
-            if count == max_samples:
-                return
+                count += 1
+                if count == max_samples:
+                    return
 
     dataset_name = local_path or f"{subset}/{split}"
     if max_samples is not None:

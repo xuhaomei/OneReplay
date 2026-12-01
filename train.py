@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import yaml
-from datasets import Dataset
+from datasets import Dataset, IterableDataset
 from datasets.fingerprint import Hasher
 from transformers import (
     AutoModelForCausalLM,
@@ -13,7 +13,12 @@ from transformers import (
     set_seed,
 )
 
-from sft_data import load_sft_tokenizer, selected_examples
+from sft_data import (
+    DEFAULT_TOKENIZE_BATCH_SIZE,
+    load_sft_tokenizer,
+    selected_examples,
+    validate_tokenize_batch_size,
+)
 
 
 class SFTTrainer(Trainer):
@@ -69,30 +74,55 @@ def tokenized_examples(**kwargs):
 
 def training_samples(tokenizer, data):
     kwargs = {"tokenizer": tokenizer, **data}
-    fingerprint = None
+    batch_size = kwargs.pop("tokenize_batch_size", DEFAULT_TOKENIZE_BATCH_SIZE)
+    validate_tokenize_batch_size(batch_size)
+    file_identity = ()
     if kwargs.get("local_path"):
         path = Path(kwargs["local_path"]).resolve()
         kwargs["local_path"] = path
         info = path.stat()
         # 同一路径的本地数据更新后，重新分词。
-        fingerprint = Hasher.hash(
-            (selected_examples, kwargs, info.st_ino, info.st_mtime_ns, info.st_size)
-        )
+        file_identity = (info.st_ino, info.st_mtime_ns, info.st_size)
+    # 批大小只影响预处理速度，无需为同一份样本重建 Arrow 缓存。
+    fingerprint = Hasher.hash((selected_examples, kwargs, *file_identity))
     return Dataset.from_generator(
-        tokenized_examples, gen_kwargs=kwargs, fingerprint=fingerprint
+        tokenized_examples,
+        gen_kwargs={**kwargs, "tokenize_batch_size": batch_size},
+        fingerprint=fingerprint,
     )
 
 
 def train(config):
+    data = config["dataset"].copy()
+    streaming = data.pop("streaming", False)
+    validation_ratio = data.pop("validation_ratio", 0)
+    if not isinstance(streaming, bool):
+        raise ValueError("dataset.streaming 必须是 true 或 false")
+
     training = config["training"].copy()
     attn_implementation = training.pop("attn_implementation", None)
     use_cache = training.pop("use_cache", None)
     if use_cache is not None and not isinstance(use_cache, bool):
         raise ValueError("training.use_cache 必须是 true、false 或 null")
+    if streaming:
+        # 数据是一条有序的输入流，一个 worker 即可后台分词并预取。
+        training.setdefault("dataloader_num_workers", 1)
     args = TrainingArguments(**training)
+    if streaming:
+        if args.max_steps <= 0:
+            raise ValueError("dataset.streaming=true 需要设置正数 training.max_steps")
+        if validation_ratio or args.group_by_length:
+            raise ValueError("流式训练需要 dataset.validation_ratio=0 和 training.group_by_length=false")
+        if args.include_tokens_per_second:
+            raise ValueError(
+                "流式训练请使用 training.include_num_input_tokens_seen=non_padding 统计吞吐"
+            )
     if args.process_index == 0:
         # 只修改日志副本，训练仍使用传入的配置。
-        display_config = {**config, "training": config["training"].copy()}
+        display_config = {
+            **config,
+            "training": {**config["training"], **training},
+        }
         for key in ("hub_token", "push_to_hub_token"):
             if display_config["training"].get(key):
                 display_config["training"][key] = "<redacted>"
@@ -121,21 +151,30 @@ def train(config):
             )
         )
 
-    data = config["dataset"].copy()
-    validation_ratio = data.pop("validation_ratio", 0)
-    with args.main_process_first(desc="prepare SFT dataset"):
-        samples = training_samples(tokenizer, data)
-        train_data, eval_data = samples, None
-        if validation_ratio:
-            partitions = samples.train_test_split(
-                test_size=validation_ratio, seed=args.seed
-            )
-            train_data, eval_data = partitions["train"], partitions["test"]
+    eval_data = None
+    if streaming:
+        samples = IterableDataset.from_generator(
+            tokenized_examples, gen_kwargs={"tokenizer": tokenizer, **data}
+        )
+        shuffle_seed = args.data_seed if args.data_seed is not None else args.seed
+        # 读到末尾时继续下一遍，让每个优化器步都有足够的微批。
+        train_data = samples.shuffle(seed=shuffle_seed, buffer_size=128).repeat(None)
+    else:
+        with args.main_process_first(desc="prepare SFT dataset"):
+            train_data = training_samples(tokenizer, data)
+            if validation_ratio:
+                partitions = train_data.train_test_split(
+                    test_size=validation_ratio, seed=args.seed
+                )
+                train_data, eval_data = partitions["train"], partitions["test"]
 
     if args.should_log:
-        print(
-            f"训练样本 {len(train_data)} 条，验证样本 {len(eval_data) if eval_data is not None else 0} 条"
-        )
+        if streaming:
+            print(f"流式分词训练，共 {args.max_steps} 个优化器步", flush=True)
+        else:
+            print(
+                f"训练样本 {len(train_data)} 条，验证样本 {len(eval_data) if eval_data is not None else 0} 条"
+            )
 
     trainer = SFTTrainer(
         model=model,
