@@ -92,7 +92,7 @@ def training_samples(tokenizer, data):
     )
 
 
-def train(config, *, prepare_dataset=None):
+def train(config, *, prepare_dataset=None, trainer_factory=SFTTrainer, model_loader=None):
     data = config["dataset"].copy()
     streaming = data.pop("streaming", False)
     validation_ratio = data.pop("validation_ratio", 0)
@@ -137,7 +137,8 @@ def train(config, *, prepare_dataset=None):
     model_kwargs = {}
     if attn_implementation is not None:
         model_kwargs["attn_implementation"] = attn_implementation
-    model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
+    load_model = model_loader or AutoModelForCausalLM.from_pretrained
+    model = load_model(model_path, **model_kwargs)
     model.config.pad_token_id = model.generation_config.pad_token_id = (
         tokenizer.pad_token_id
     )
@@ -180,7 +181,7 @@ def train(config, *, prepare_dataset=None):
                 f"训练样本 {len(train_data)} 条，验证样本 {len(eval_data) if eval_data is not None else 0} 条"
             )
 
-    trainer = SFTTrainer(
+    trainer = trainer_factory(
         model=model,
         args=args,
         use_cache=use_cache,
