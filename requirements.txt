@@ -6,6 +6,9 @@ flash_attn==2.7.4.post1
 datasets==4.8.5
 huggingface-hub==0.36.2
 PyYAML==6.0.4
+inspect-evals==0.3.106
+inspect-ai==0.3.280
+agent-client-protocol==0.12.1
 
 # 固定助手回答掩码和 Hugging Face 流式读取使用的底层库。
 tokenizers==0.22.2
