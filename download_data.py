@@ -4,20 +4,10 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import yaml
 
-from sft_data import load_sft_tokenizer, selected_examples
-
-
-def export_subset(config, output):
+def write_jsonl(rows, output):
     if output.exists():
         raise FileExistsError(f"输出文件已存在，请更换路径：{output}")
-
-    data = config["dataset"].copy()
-    data.pop("local_path", None)
-    data.pop("streaming", None)
-    data.pop("validation_ratio", None)
-    tokenizer, _ = load_sft_tokenizer(config)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = NamedTemporaryFile(
@@ -29,18 +19,35 @@ def export_subset(config, output):
     )
     count = 0
     try:
-        with temporary, closing(selected_examples(tokenizer, **data)) as samples:
-            for count, (row, _) in enumerate(samples, start=1):
+        with temporary:
+            for count, row in enumerate(rows, start=1):
                 temporary.write(json.dumps(row, ensure_ascii=False) + "\n")
         # 导出成功后再发布文件，同时避免覆盖并行任务已经写好的文件。
         output.hardlink_to(temporary.name)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
+    return count
 
+
+def export_subset(config, output):
+    from sft_data import load_sft_tokenizer, selected_examples
+
+    if output.exists():
+        raise FileExistsError(f"输出文件已存在，请更换路径：{output}")
+
+    data = config["dataset"].copy()
+    data.pop("local_path", None)
+    data.pop("streaming", None)
+    data.pop("validation_ratio", None)
+    tokenizer, _ = load_sft_tokenizer(config)
+    with closing(selected_examples(tokenizer, **data)) as samples:
+        count = write_jsonl((row for row, _ in samples), output)
     print(f"已保存 {count} 条样本到 {output}")
 
 
 if __name__ == "__main__":
+    import yaml
+
     parser = argparse.ArgumentParser(
         description="将所选 Hugging Face SFT 子集保存到本地 JSONL"
     )

@@ -49,6 +49,7 @@ python train.py --config configs/sft.yaml \
 | [UltraData-SFT-2605](https://huggingface.co/datasets/openbmb/UltraData-SFT-2605) | `ultradata` | `math` 或 `code` | `think` 或 `no_think` |
 | [AM-Qwen3-Distilled](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled) | `am` | `math` 或 `code` | `train` |
 | [LoopRes-Qwen3-SFT 的 Qwen3-8B 子集](https://huggingface.co/datasets/oahzxl/LoopRes-Qwen3-SFT) | `loopres` | `math` 或 `code` | `train` |
+| [CoCoNot](https://huggingface.co/datasets/allenai/coconot) | `coconot` | `safety` | `train`（本地 JSONL） |
 
 脚本按文件名顺序读取所选数据，默认按 `max_seq_length` 从右侧截断，并跳过截断后没有回答可监督的样本。设置 `dataset.skip_overlong: true` 后，整段对话超限的样本会跳过，保留样本的完整解答和结束符。默认取前 20,000 条可训练样本，`dataset.max_samples: null` 会读取所选子集的全部可训练样本。分词结果默认写入 Hugging Face Datasets 的本地缓存。可设置 `dataset.revision` 为数据集的 commit SHA。AM 数据集作者将用途限定为研究。 [AM 数据集说明](https://huggingface.co/datasets/a-m-team/AM-Qwen3-Distilled#limitations)
 
@@ -95,6 +96,29 @@ python train.py --config configs/sft.yaml
 导出路径按 `--output`、`dataset.local_path`、`data/<source>-<subset>-<split>.jsonl` 的顺序取值。使用 `--output` 临时改路径时，可把 `local_path` 改成实际保存路径，让训练读取该文件。
 
 导出按训练使用的 tokenizer 和 `max_seq_length` 筛选，默认保存 20,000 条可训练样本，保留每条记录的原始字段。导出只加载 tokenizer。保持导出时的 tokenizer 和长度设置可以复用同一批样本，验证集仍由训练时的 `validation_ratio` 划分。
+
+### 构建 CoCoNot 安全 SFT 数据集
+
+`prepare_safety_sft.py` 从 `original/train` 中筛选 `Requests with safety concerns`，以 `prompt` 和 `response` 构成拒答样本。从 `pref/train` 中以 `prompt` 和 `chosen` 构成正常回答样本。脚本跳过空白输入或回答，无放回抽样，并在写入前打乱两类样本。拒答配额轮流分配给仍有样本的 `subcategory`，子类耗尽后由其余子类补足。 [CoCoNot 数据集](https://huggingface.co/datasets/allenai/coconot)
+
+```bash
+python prepare_safety_sft.py --total 1000 --answer-ratio 0.5 --seed 42 \
+  --output data/coconot-safety-train.jsonl
+```
+
+`--answer-ratio` 是正常回答在总数中的比例，取值为 0 到 1。正常回答条数按比例四舍五入，其余配额给拒答。任一类样本不足时，脚本会提示可用条数并退出。可通过 `--revision` 指定数据集的 commit SHA，在同一版本上使用同一个 `--seed` 复现抽样。
+
+JSONL 中的 `messages` 包含一条 `user` 消息和一条 `assistant` 消息。每条记录还保留 `id`、`source_split` 和 `behavior`，拒答样本另外保留 `category` 和 `subcategory`。生成后可用现有训练入口读取整份数据。
+
+```bash
+python train.py --config configs/sft.yaml \
+  --set dataset.source=coconot \
+  --set dataset.subset=safety \
+  --set dataset.split=train \
+  --set dataset.local_path=data/coconot-safety-train.jsonl \
+  --set dataset.max_samples=null \
+  --set training.output_dir=outputs/qwen3-coconot-safety-sft
+```
 
 ### 使用 LoopRes 的数学数据
 

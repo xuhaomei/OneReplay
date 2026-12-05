@@ -24,7 +24,12 @@ def read_jsonl(stream):
 
 def read_rows(source, subset, split, revision="main", local_path=None):
     """逐行读取本地 JSONL 或所选子集的远程分片。"""
-    if subset not in {"math", "code"}:
+    if source == "coconot":
+        if (subset, split) != ("safety", "train") or not local_path:
+            raise ValueError(
+                "coconot 需要 safety/train 和 prepare_safety_sft.py 生成的 dataset.local_path"
+            )
+    elif subset not in {"math", "code"}:
         raise ValueError("dataset.subset 必须是 math 或 code")
 
     if local_path:
