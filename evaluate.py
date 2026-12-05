@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import re
+from contextlib import closing
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -20,7 +21,7 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
 from eval_math import score_loopres
-from sft_data import configure_chat
+from sft_data import MEDQA_DATASET, configure_chat, medqa_prompt, read_rows
 
 
 MATH_TASKS = {
@@ -49,6 +50,7 @@ LOOPRES_SAMPLES = {
     "math500": 1,
     "humaneval_plus": 4,
     "mbpp_plus": 2,
+    "medqa": 1,
 }
 
 
@@ -275,6 +277,57 @@ def evaluate_math(task, generate_rows, args, samples):
     return metrics
 
 
+def evaluate_medqa(task, generate_rows, args, samples):
+    with closing(read_rows("medqa", "usmle", "test")) as source_rows:
+        rows = list(islice(source_rows, args.limit))
+    if not rows:
+        raise ValueError(f"{MEDQA_DATASET} 的 test split 没有评估题目")
+
+    correct = missing = truncated = 0
+    with (args.output_dir / f"{task}.jsonl").open("w", encoding="utf-8") as stream:
+        for index, (row, generation) in enumerate(
+            generate_rows(rows, medqa_prompt, args.medqa_max_new_tokens)
+        ):
+            problem_index, sample_index = divmod(index, samples)
+            final = generation["response"].rsplit("</think>", 1)[-1].strip()
+            match = re.match(
+                r"^(?:Answer:\s*)?([A-D])(?:[.):](?=\s|$)|$)", final, re.IGNORECASE
+            )
+            answer = match[1].upper() if match else None
+            gold = row["answer_idx"]
+            passed = answer == gold
+            correct += passed
+            missing += answer is None
+            truncated += generation["hit_length_limit"]
+            result = {
+                "id": problem_index,
+                "question": row["question"],
+                "options": row["options"],
+                "gold": gold,
+                "answer": answer,
+                "correct": passed,
+                **generation,
+            }
+            if args.protocol == "loopres":
+                result["sample_index"] = sample_index
+            stream.write(json.dumps(result, ensure_ascii=False) + "\n")
+
+    total_samples = len(rows) * samples
+    metrics = {
+        "dataset": MEDQA_DATASET,
+        "split": "test",
+        "correct": correct,
+        "total": len(rows),
+        "accuracy": correct / total_samples,
+        "missing_answer": missing,
+        "hit_length_limit": truncated,
+    }
+    if args.protocol == "loopres":
+        metrics["pass@1"] = metrics["accuracy"]
+        metrics.update(samples_per_problem=samples, total_samples=total_samples)
+    return metrics
+
+
 def code_dataset_path(task):
     name, version, override = CODE_TASKS[task]
     local_path = os.environ.get(override)
@@ -359,7 +412,7 @@ def main():
     parser.add_argument(
         "--tokenizer", help="指定 tokenizer，便于基础模型和微调模型共享对话模板"
     )
-    parser.add_argument("--tasks", nargs="+", choices=tasks, default=tasks)
+    parser.add_argument("--tasks", nargs="+", choices=[*tasks, "medqa"], default=tasks)
     parser.add_argument(
         "--output-dir", required=True, type=Path, help="本次评估的新输出目录"
     )
@@ -371,6 +424,9 @@ def main():
     )
     parser.add_argument(
         "--code-max-new-tokens", type=positive_integer, help="贪心默认 2048，loopres 默认 32768"
+    )
+    parser.add_argument(
+        "--medqa-max-new-tokens", type=positive_integer, help="贪心默认 128，loopres 默认 32768"
     )
     parser.add_argument(
         "--samples-per-problem", type=positive_integer, help="覆盖 loopres 模式的每题采样次数"
@@ -400,6 +456,9 @@ def main():
     sampling = LOOPRES_SAMPLING if use_loopres else None
     args.math_max_new_tokens = args.math_max_new_tokens or (LOOPRES_MAX_NEW_TOKENS if use_loopres else 4096)
     args.code_max_new_tokens = args.code_max_new_tokens or (LOOPRES_MAX_NEW_TOKENS if use_loopres else 2048)
+    args.medqa_max_new_tokens = args.medqa_max_new_tokens or (
+        LOOPRES_MAX_NEW_TOKENS if use_loopres else 128
+    )
     if use_loopres and args.enable_thinking is None:
         args.enable_thinking = True
 
@@ -464,7 +523,10 @@ def main():
             generate_batches, enable_thinking=args.enable_thinking is True,
             sampling=sampling, samples=samples,
         )
-        run_task = evaluate_math if task in MATH_TASKS else generate_code
+        if task == "medqa":
+            run_task = evaluate_medqa
+        else:
+            run_task = evaluate_math if task in MATH_TASKS else generate_code
         metrics = run_task(task, generate_rows, args, samples)
         summary["results"][task] = metrics
         write_json(args.output_dir / "summary.json", summary)

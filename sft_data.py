@@ -9,6 +9,7 @@ from transformers import AutoTokenizer
 
 
 DEFAULT_TOKENIZE_BATCH_SIZE = 32
+MEDQA_DATASET = "GBaker/MedQA-USMLE-4-options"
 
 
 def validate_tokenize_batch_size(batch_size):
@@ -29,6 +30,9 @@ def read_rows(source, subset, split, revision="main", local_path=None):
             raise ValueError(
                 "coconot 需要 safety/train 和 prepare_safety_sft.py 生成的 dataset.local_path"
             )
+    elif source == "medqa":
+        if subset != "usmle" or split not in {"train", "test"}:
+            raise ValueError("medqa 使用 usmle/train 或 usmle/test")
     elif subset not in {"math", "code"}:
         raise ValueError("dataset.subset 必须是 math 或 code")
 
@@ -45,6 +49,9 @@ def read_rows(source, subset, split, revision="main", local_path=None):
         elif source == "loopres" and split == "train":
             root = f"datasets/oahzxl/LoopRes-Qwen3-SFT@{revision}"
             paths = [f"{root}/Qwen3-8B/{split}.jsonl"]
+        elif source == "medqa":
+            root = f"datasets/{MEDQA_DATASET}@{revision}"
+            paths = [f"{root}/phrases_no_exclude_{split}.jsonl"]
         else:
             raise ValueError(
                 "ultradata 的 split 为 think 或 no_think，am 和 loopres 的 split 为 train"
@@ -68,7 +75,22 @@ def read_rows(source, subset, split, revision="main", local_path=None):
                     yield row
 
 
+def medqa_prompt(row):
+    options = "\n".join(f"{letter}. {row['options'][letter]}" for letter in "ABCD")
+    return (
+        "Choose the best answer. Respond with the option letter followed by the answer text."
+        f"\n\n{row['question']}\n\n{options}"
+    )
+
+
 def to_messages(row, source):
+    if source == "medqa":
+        letter = row["answer_idx"]
+        return [
+            {"role": "user", "content": medqa_prompt(row)},
+            {"role": "assistant", "content": f"{letter}. {row['options'][letter]}"},
+        ]
+
     if source == "loopres":
         # generation 已包含教师的推理和最终答案，原样作为 assistant 回复。
         return [
@@ -197,6 +219,8 @@ def selected_examples(
     tokenize_batch_size=DEFAULT_TOKENIZE_BATCH_SIZE,
 ):
     """按训练规则筛选，同时保留原始行供导出。"""
+    if source == "medqa" and split != "train":
+        raise ValueError("medqa 训练和导出使用 usmle/train，test 由 evaluate.py 读取")
     if (max_samples is not None and max_samples < 1) or max_seq_length < 2:
         raise ValueError("max_samples 须为 null 或至少为 1，max_seq_length 至少为 2")
     validate_tokenize_batch_size(tokenize_batch_size)
